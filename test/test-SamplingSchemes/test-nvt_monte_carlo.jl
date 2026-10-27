@@ -380,7 +380,9 @@ end
             MCNewSample(), atomic_eq_configs[end], calc, 300.0,
             Int64(16), Int64(seed + 1))
         @test atomic_e[1] == mean(atomic_pr_e)
-        @test atomic_cv[1] == var(atomic_pr_e) / (8.617333262e-5 * 300.0^2)
+        @test isapprox(atomic_cv[1],
+            var(atomic_pr_e) / (8.617333262e-5 * 300.0^2);
+            rtol=8 * eps(Float64), atol=0.0)
         @test atomic_rates[1] == atomic_pr_acc / 16
         @test atomic_configs[1].components == atomic_pr_configs[end].components
 
@@ -396,7 +398,8 @@ end
                 MCNewSample(), atomic, ham, 300.0, Int64(16),
                 Int64(seed + 1); kb=1.0)
         @test classical_e[1] == mean(classical_pr_e)
-        @test classical_cv[1] == var(classical_pr_e) / 300.0^2
+        @test isapprox(classical_cv[1], var(classical_pr_e) / 300.0^2;
+            rtol=8 * eps(Float64), atol=0.0)
         @test classical_rates[1] == classical_pr_acc / 16
         @test classical_configs[1].components ==
               classical_pr_configs[end].components

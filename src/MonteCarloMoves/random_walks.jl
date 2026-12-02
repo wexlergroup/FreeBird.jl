@@ -169,6 +169,11 @@ Perform a Monte Carlo random walk on the atomic/molecular system. Specialized fo
 - `accept_rate::Float64`: The acceptance rate of the random walk.
 - `at::AtomWalker`: The updated walker.
 
+After a walk that accepted at least one move, the energy is evaluated from scratch (the full
+`interacting_energy` plus the frozen part) and the ceiling is tested again on that value, as the
+`ExternalFieldPotential` method and the grand-canonical steps do. The moves themselves are tested on an
+energy carried by single-atom differences, whose rounding at large energies would otherwise stay in the
+stored energy and pass to every later clone.
 """
 function MC_random_walk!(
                     n_steps::Int, 
@@ -202,6 +207,11 @@ function MC_random_walk!(
             n_accept += 1
             accept_this_walker = true
         end
+    end
+    if accept_this_walker
+        at.energy = interacting_energy(at.configuration, pot, at.list_num_par, at.frozen) +
+                    at.energy_frozen_part
+        accept_this_walker = at.energy < emax
     end
     return accept_this_walker, n_accept/n_steps, at
 end
@@ -275,6 +285,12 @@ Perform a Monte Carlo random walk on the atomic/molecular system with an externa
 # Returns
 - `accept_this_walker::Bool`: Whether the walker is accepted or not.
 - `accept_rate::Float64`: The acceptance rate of the random walk.
+
+After a walk that accepted at least one move, the energy is evaluated from scratch (the full
+`interacting_energy` plus the frozen part) and the ceiling is tested again on that value, as the
+`ExternalFieldPotential` method and the grand-canonical steps do. The moves themselves are tested on an
+energy carried by single-atom differences, whose rounding at large energies would otherwise stay in the
+stored energy and pass to every later clone.
 """
 function MC_random_walk!(
                     n_steps::Int, 
@@ -309,6 +325,11 @@ function MC_random_walk!(
             n_accept += 1
             accept_this_walker = true
         end
+    end
+    if accept_this_walker
+        at.energy = interacting_energy(at.configuration, pot, at.list_num_par, at.frozen,
+                                       surface.configuration) + at.energy_frozen_part
+        accept_this_walker = at.energy < emax
     end
     return accept_this_walker, n_accept/n_steps, at
 end

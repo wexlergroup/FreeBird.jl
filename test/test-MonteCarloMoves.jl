@@ -68,7 +68,12 @@
                 @test typeof(accept_this_walker) == Bool
                 @test 0.0 <= accept_rate <= 1.0
                 @test typeof(updated_atw) == typeof(atw)
-                @test updated_atw.energy <= emax
+                # The walker's energy is not assigned before the walk (it starts at 0 eV), so the
+                # energy the walk carries by differences is not the walker's energy. A walk that
+                # accepted a move now stores the whole energy of the walked configuration and
+                # reports whether it lies below the ceiling; the previous assertion,
+                # `updated_atw.energy <= emax`, held only for the carried value.
+                @test !accept_this_walker || updated_atw.energy < emax
             end
 
             @testset "AtomWalker MC_random_walk_2D! tests" begin

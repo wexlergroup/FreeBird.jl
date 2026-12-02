@@ -13,6 +13,11 @@ Returns
 - `accept_this_walker::Bool`: Whether the walker is accepted or not.
 - `accept_rate::Float64`: The acceptance rate of the mixed moves.
 - `at::AtomWalker{C}`: The updated `AtomWalker`.
+
+A displacement is tested on an energy carried by single-atom differences and a swap on the whole energy.
+After a walk that accepted at least one move, the energy is evaluated from scratch (the full
+`interacting_energy` plus the frozen part) and the ceiling is tested again on that value, so the rounding
+of the differences at large energies does not stay in the stored energy.
 """
 function MC_mixed_moves!(
                     n_steps::Int, 
@@ -70,6 +75,11 @@ function MC_mixed_moves!(
                 accept_this_walker = true
             end
         end
+    end
+    if accept_this_walker
+        at.energy = interacting_energy(at.configuration, pot, at.list_num_par, at.frozen) +
+                    at.energy_frozen_part
+        accept_this_walker = at.energy < emax
     end
     return accept_this_walker, n_accept/n_steps, at
 end

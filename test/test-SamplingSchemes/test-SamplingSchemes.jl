@@ -55,6 +55,8 @@ include("test-atomistic-gc-interacting-regressions.jl")
     include("test-ns-plateau-ties.jl")
     # the serial atomistic nested-sampling steps keep a clone whose walk accepted no move
     include("test-atomistic-unmoved-clone.jl")
+    # the canonical displacement walks store the whole energy of the walked configuration
+    include("test-atomistic-walk-energy.jl")
     # test the compression conventions of the per-cull charge and the iteration-based reductions,
     # and the n_live ledger column
     include("test-compression-convention.jl")

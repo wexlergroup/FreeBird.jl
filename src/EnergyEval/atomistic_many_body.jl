@@ -70,14 +70,18 @@ end
 Evaluate total potential energy (eV) of `system` using the wrapped ASE
 calculator.
 """
-function interacting_energy(system::AbstractSystem, calc::PyMLPotential)
-    return AtomsCalculators.potential_energy(system, calc.calc)
+function interacting_energy(
+    system::AbstractSystem, calc::Union{PyMLPotential,AtomisticPotential}
+)
+    return uconvert(u"eV", AtomsCalculators.potential_energy(system, calc.calc))
 end
 
 # variant with list_num_par/frozen passed by callers in LJ workflow
-function interacting_energy(system::AbstractSystem,
-                            calc::PyMLPotential,
-                            list_num_par::Vector{Int},
-                            frozen::Vector{Bool})
+function interacting_energy(
+    system::AbstractSystem,
+    calc::Union{PyMLPotential,AtomisticPotential},
+    list_num_par::Vector{Int},
+    frozen::Vector{Bool},
+)
     return interacting_energy(system, calc)
 end

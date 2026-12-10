@@ -31,7 +31,7 @@ using AtomsCalculators
 using ASEconvert
 using PythonCall
 
-export ASELennardJones, MACEPotential, OrbPotential, PyMLPotential
+export ASELennardJones, MACEPotential, OrbPotential, PyMLPotential, AtomisticPotential
 export mace_model, orb_model, uma_model, chgnet_model, upet_model
 export pair_energy, two_body_energy, many_body_energy, total_energy
 
@@ -104,5 +104,7 @@ include("lennardjones.jl")
 include("gupta.jl")
 
 include("ase_calculators.jl")
+
+include("atoms_calculators.jl")
 
 end # module AbstractPotentials

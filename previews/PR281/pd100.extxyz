@@ -1,0 +1,28 @@
+5
+Lattice="5.581900930686607 0.0 0.0 0.0 5.581900930686607 0.0 0.0 0.0 0.0" Properties=species:S:1:pos:R:3 pbc="T T F" atomic_lattice_schema=2 energy=-0.04 energy_f64="f64=-0.04" iter=0 energy_convention="bare_E_v1" freebird_walker="AtomicLattice" lattice_geometry="SquareLattice" lattice_atom="symbols=Pd" ase_surface="fcc100" adsorbate_atoms="symbols=O" supercell_dimensions="2,2,1" lattice_constant="f64=3.947" lattice_periodicity="1,1,0" num_nearest_neighbors=2 image_multiplicity=1 type_of_sites="hollow" adsorbate_height="f64=1.0" site_geometry_fingerprint="fnv64=a28fa19fa6959d21" component_occupations="bits=0001"
+Pd 0.0 0.0 0.0
+Pd 2.7909504653433035 0.0 0.0
+Pd 0.0 2.7909504653433035 0.0
+Pd 2.7909504653433035 2.7909504653433035 0.0
+O 4.186425698014955 4.186425698014955 1.0
+5
+Lattice="5.581900930686607 0.0 0.0 0.0 5.581900930686607 0.0 0.0 0.0 0.0" Properties=species:S:1:pos:R:3 pbc="T T F" atomic_lattice_schema=2 energy=-0.04 energy_f64="f64=-0.04" iter=0 energy_convention="bare_E_v1" freebird_walker="AtomicLattice" lattice_geometry="SquareLattice" lattice_atom="symbols=Pd" ase_surface="fcc100" adsorbate_atoms="symbols=O" supercell_dimensions="2,2,1" lattice_constant="f64=3.947" lattice_periodicity="1,1,0" num_nearest_neighbors=2 image_multiplicity=1 type_of_sites="hollow" adsorbate_height="f64=1.0" site_geometry_fingerprint="fnv64=a28fa19fa6959d21" component_occupations="bits=0010"
+Pd 0.0 0.0 0.0
+Pd 2.7909504653433035 0.0 0.0
+Pd 0.0 2.7909504653433035 0.0
+Pd 2.7909504653433035 2.7909504653433035 0.0
+O 1.3954752326716515 4.186425698014955 1.0
+5
+Lattice="5.581900930686607 0.0 0.0 0.0 5.581900930686607 0.0 0.0 0.0 0.0" Properties=species:S:1:pos:R:3 pbc="T T F" atomic_lattice_schema=2 energy=-0.04 energy_f64="f64=-0.04" iter=0 energy_convention="bare_E_v1" freebird_walker="AtomicLattice" lattice_geometry="SquareLattice" lattice_atom="symbols=Pd" ase_surface="fcc100" adsorbate_atoms="symbols=O" supercell_dimensions="2,2,1" lattice_constant="f64=3.947" lattice_periodicity="1,1,0" num_nearest_neighbors=2 image_multiplicity=1 type_of_sites="hollow" adsorbate_height="f64=1.0" site_geometry_fingerprint="fnv64=a28fa19fa6959d21" component_occupations="bits=0100"
+Pd 0.0 0.0 0.0
+Pd 2.7909504653433035 0.0 0.0
+Pd 0.0 2.7909504653433035 0.0
+Pd 2.7909504653433035 2.7909504653433035 0.0
+O 4.186425698014955 1.3954752326716515 1.0
+5
+Lattice="5.581900930686607 0.0 0.0 0.0 5.581900930686607 0.0 0.0 0.0 0.0" Properties=species:S:1:pos:R:3 pbc="T T F" atomic_lattice_schema=2 energy=-0.04 energy_f64="f64=-0.04" iter=0 energy_convention="bare_E_v1" freebird_walker="AtomicLattice" lattice_geometry="SquareLattice" lattice_atom="symbols=Pd" ase_surface="fcc100" adsorbate_atoms="symbols=O" supercell_dimensions="2,2,1" lattice_constant="f64=3.947" lattice_periodicity="1,1,0" num_nearest_neighbors=2 image_multiplicity=1 type_of_sites="hollow" adsorbate_height="f64=1.0" site_geometry_fingerprint="fnv64=a28fa19fa6959d21" component_occupations="bits=1000"
+Pd 0.0 0.0 0.0
+Pd 2.7909504653433035 0.0 0.0
+Pd 0.0 2.7909504653433035 0.0
+Pd 2.7909504653433035 2.7909504653433035 0.0
+O 1.3954752326716515 1.3954752326716515 1.0

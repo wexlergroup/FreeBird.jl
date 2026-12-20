@@ -1,4 +1,4 @@
-# A mask-only extension exercises the lattice sampling adapter.
+# A lattice extension can store occupations in component masks alone.
 struct MaskOnlyLattice <: AbstractLattice
     components::Vector{Vector{Bool}}
 end
@@ -25,8 +25,19 @@ function FreeBird.MonteCarloMoves.lattice_delete_particle!(lattice::MaskOnlyLatt
     return true, lattice, site
 end
 
+mutable struct FailingAtomicDelta <: ClassicalHamiltonian
+    remaining::Int
+end
+FreeBird.AbstractHamiltonians.supports_site_deltas(::FailingAtomicDelta) = true
+FreeBird.EnergyEval.interacting_energy(::AtomicLattice, ::FailingAtomicDelta) = 0.0u"eV"
+function FreeBird.EnergyEval.site_flip_delta(::AtomicLattice, h::FailingAtomicDelta, ::Int)
+    h.remaining -= 1
+    h.remaining == 0 && error("injected delta failure")
+    return 0.0u"eV"
+end
+
 @testset "Monte Carlo Moves tests" begin
-    @testset "AtomicLattice adapter preserves custom lattice mutations" begin
+    @testset "Custom lattice insertions and deletions" begin
         for route in (:insert, :delete), mode in (:per_proposal, :carried)
             inserting = route === :insert
             lattice = MaskOnlyLattice([[!inserting, false]])
@@ -122,7 +133,83 @@ class FreeBirdProposalFaultCalculator:
             @test walker.iter == 7
             @test interacting_energy(lattice, calculator) == 0.0u"eV"
             @test lattice.synced_components == masks
-            @test !lattice.ase_dirty
+            @test length(lattice.ase_lattice) == prod(lattice.supercell_dimensions) + sum(sum, masks)
+        end
+    end
+
+    @testset "AtomicLattice incremental proposal failures" begin
+        lattice = AtomicLattice{1,SquareLattice}(
+            lattice_atom="Pd", supercell_dimensions=(2, 2, 1),
+            lattice_constant=3.947, periodicity=(true, true, false),
+            adsorbate_atoms=["O"], components=[[true, false, false, false]],
+            num_nearest_neighbors=1, image_multiplicity=true, type_of_sites=["ontop"])
+        for route in (:insert, :delete, :fixed, :uniform_pair, :occupied_empty)
+            walker = LatticeWalker(deepcopy(lattice); iter=7)
+            swap = route in (:fixed, :uniform_pair, :occupied_empty)
+            model = FailingAtomicDelta(swap ? 2 : 1)
+            Random.seed!(42)
+            if route == :fixed
+                @test_throws ErrorException MC_random_walk!(50, walker, model, 1.0;
+                                                           incremental=true)
+            else
+                @test_throws ErrorException MC_grand_canonical_walk!(
+                    50, walker, model, 1.0, 0.0; incremental=true,
+                    p_move=swap ? 1.0 : 0.0, p_insert=route == :insert ? 1.0 : 0.0,
+                    swap_mode=swap ? route : :uniform_pair)
+            end
+            @test model.remaining == 0
+            @test walker.configuration.components == lattice.components
+            @test walker.energy == 0.0u"eV"
+            @test walker.iter == 7
+            @test_nowarn sync_ase_lattice!(walker.configuration)
+        end
+    end
+
+    @testset "Integer coupling with periodic self-images" begin
+        lattice = AtomicLattice{1,SquareLattice}(
+            lattice_atom="Pd", supercell_dimensions=(1, 1, 1),
+            lattice_constant=3.947, periodicity=(true, true, false),
+            adsorbate_atoms=["O"], components=[0], num_nearest_neighbors=1,
+            image_multiplicity=true, type_of_sites=["hollow"])
+        h = GenericLatticeHamiltonian(0u"eV", [1]u"eV")
+        @test site_flip_delta(lattice, h, 1) == 2u"eV"
+        set_occupied!(lattice, 1, true)
+        @test interacting_energy(lattice, h) == 2u"eV"
+        @test site_flip_delta(lattice, h, 1) == -2u"eV"
+    end
+
+    @testset "AtomicLattice contact and cavity sites" begin
+        lattice = AtomicLattice{2,SquareLattice}(
+            lattice_atom="Pd", surface=:fcc100,
+            supercell_dimensions=(2, 2, 2), lattice_constant=3.947,
+            periodicity=(true, true, false), adsorbate_atoms=["H", "O"],
+            components=[falses(4), [true, false, false, false]],
+            num_nearest_neighbors=2, image_multiplicity=true, type_of_sites=["ontop"])
+
+        # Sites 2 and 3 share an edge with O. Site 4 is diagonally opposite.
+        @test lattice_biased_sites(lattice; predicate=:contact) == [2, 3]
+        @test lattice_biased_sites(lattice; predicate=:cavity) == [4]
+        @test lattice_biased_sites(lattice; predicate=:contact, shells=2) == [2, 3, 4]
+        @test isempty(lattice_biased_sites(lattice; predicate=:cavity, shells=2))
+        set_occupied!(lattice, 2, true, 1)
+        @test lattice_biased_sites(lattice; predicate=:contact) == [3, 4]
+    end
+
+    @testset "AtomicLattice contact-biased deletion of the last particle" begin
+        lattice = AtomicLattice{1,SquareLattice}(
+            lattice_atom="Pd", supercell_dimensions=(2, 1, 1),
+            lattice_constant=3.947, periodicity=(true, true, false),
+            adsorbate_atoms=["O"], components=[[true, false]],
+            num_nearest_neighbors=1, type_of_sites=["hollow"])
+        h = GenericLatticeHamiltonian(0.0, [0.0], u"eV")
+
+        # Only uniform insertion can reverse this deletion, so acceptance is min(1, 1/(4z0)).
+        for (z0, remaining) in ((0.25, 0), (0.5, 1), (1.0, 1))
+            walker = LatticeWalker(deepcopy(lattice))
+            Random.seed!(4)  # Propose deletion with a Metropolis draw of 0.677.
+            MC_grand_canonical_walk!(1, walker, h, 1.0, 0.0;
+                                     p_move=0.0, p_insert=0.5, p_bias=0.5, z0=z0)
+            @test n_occupied(walker.configuration) == remaining
         end
     end
 
@@ -147,7 +234,8 @@ class FreeBirdProposalFaultCalculator:
         @test accepted
         @test walker.configuration.components !=
               walker.configuration.synced_components
-        @test walker.configuration.ase_dirty
+        sync_ase_lattice!(walker.configuration)
+        @test walker.configuration.synced_components == walker.configuration.components
 
         matrix_ham = MLatticeHamiltonian(1, [pair])
         matrix_walker = LatticeWalker(deepcopy(atomic),
@@ -156,9 +244,26 @@ class FreeBirdProposalFaultCalculator:
         matrix_result = @test_nowarn MC_random_walk!(
             1, matrix_walker, matrix_ham, 1.0e6; incremental=true)
         @test matrix_result[1]
+        @test matrix_walker.configuration.components == walker.configuration.components
         @test isapprox(matrix_walker.energy,
                        interacting_energy(matrix_walker.configuration,
                                           matrix_ham))
+
+        # Uniform insertions and deletions use the same draws in both walks.
+        Random.seed!(42)
+        full = MC_grand_canonical_walk!(100, walker, pair, 1.0, 0.0; p_move=0.0, p_insert=0.5)
+        Random.seed!(42)
+        incremental = MC_grand_canonical_walk!(100, matrix_walker, matrix_ham, 1.0, 0.0;
+                                                p_move=0.0, p_insert=0.5, incremental=true)
+        @test full[6] == incremental[6]
+        @test matrix_walker.configuration.components == walker.configuration.components
+        @test matrix_walker.energy ≈ walker.energy
+
+        # Both walks must reject edited geometry before proposing a local flip.
+        walker.configuration.neighbors[1][1][1] = 1
+        @test_throws ArgumentError MC_random_walk!(1, walker, pair, 1.0; incremental=true)
+        @test_throws ArgumentError MC_grand_canonical_walk!(
+            1, walker, pair, 1.0, 0.0; incremental=true)
     end
 
     @testset "Swap occupied sites across components tests" begin

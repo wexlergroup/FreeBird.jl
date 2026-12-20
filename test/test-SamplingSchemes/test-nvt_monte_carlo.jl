@@ -1,3 +1,35 @@
+struct ExternalNVTHamiltonian <: ClassicalHamiltonian end
+FreeBird.SamplingSchemes.nvt_monte_carlo(::MCNewSample, ::AbstractLattice,
+    ::ExternalNVTHamiltonian, ::Float64, ::Int, ::Int) = :external
+FreeBird.SamplingSchemes.monte_carlo_sampling(::MCNewSample, ::AbstractLattice,
+    ::ExternalNVTHamiltonian, ::MetropolisMCParameters) = :external
+
+struct PhaseOnlyHamiltonian <: ClassicalHamiltonian
+    seeds::Vector{Int}
+end
+FreeBird.AbstractHamiltonians._coupling_type(::PhaseOnlyHamiltonian) = typeof(0.0u"eV")
+FreeBird.EnergyEval.interacting_energy(::AbstractLattice, ::PhaseOnlyHamiltonian) = 0.0u"eV"
+
+function FreeBird.SamplingSchemes.nvt_monte_carlo(::MCNewSample, lattice::AbstractLattice,
+        h::PhaseOnlyHamiltonian, ::Float64, steps::Int, seed::Int)
+    push!(h.seeds, seed)
+    return zeros(steps), fill(lattice, steps), steps
+end
+function FreeBird.SamplingSchemes.nvt_monte_carlo(::MCNewSample, lattice::AbstractLattice,
+        h::SiteFieldLatticeHamiltonian{PhaseOnlyHamiltonian}, ::Float64, steps::Int, seed::Int; kb)
+    push!(h.base.seeds, seed)
+    return fill(kb, steps), fill(lattice, steps), steps
+end
+
+struct VerbosePhaseHamiltonian <: ClassicalHamiltonian
+    seeds::Vector{Int}
+end
+function FreeBird.SamplingSchemes.nvt_monte_carlo(::MCNewSample, lattice::AbstractLattice,
+        h::VerbosePhaseHamiltonian, ::Float64, steps::Int, seed::Int; verbose=false)
+    push!(h.seeds, seed)
+    return zeros(steps), fill(lattice, steps), steps
+end
+
 @testset "nvt_monte_carlo.jl tests" begin
 
     @testset "MCMetropolisMCParameters struct tests" begin
@@ -107,19 +139,39 @@
             @test_throws ArgumentError monte_carlo_sampling(
                 MCNewSample(), lattice, model, invalid_thermal)
         end
-        flat_model = GenericLatticeHamiltonian(0.0, zeros(2), u"eV")
-        for temperature in (1e-200, 1e200)
-            parameters = MetropolisMCParameters(
-                [temperature]; equilibrium_steps=0, sampling_steps=2)
-            _, _, cvs, rates = monte_carlo_sampling(
-                MCNewSample(), lattice, flat_model, parameters)
-            @test cvs == [0.0]
-            @test rates == [1.0]
-        end
 
         zero_eq = MetropolisMCParameters(
             [300.0]; equilibrium_steps=0, sampling_steps=3,
             random_seed=42)
+        # Roundoff in the mean of three 0.1 values can make the heat capacity nonzero.
+        constant = GenericLatticeHamiltonian(0.1, zeros(2), u"eV")
+        means, _, cvs, _ = monte_carlo_sampling(MCNewSample(), lattice, constant, zero_eq)
+        @test means == [0.1]
+        @test cvs == [0.0]
+
+        external = ExternalNVTHamiltonian()
+        @test nvt_monte_carlo(MCNewSample(), lattice, external, 300.0, 5, 42) == :external
+        @test monte_carlo_sampling(MCNewSample(), lattice, external, zero_eq) == :external
+        @testset "External NVT phase methods" begin
+            phases = MetropolisMCParameters([200.0, 300.0]; equilibrium_steps=2,
+                                            sampling_steps=5, random_seed=42)
+            for model in (PhaseOnlyHamiltonian(Int[]), VerbosePhaseHamiltonian(Int[]))
+                monte_carlo_sampling(MCNewSample(), lattice, model, phases)
+                @test model.seeds == [42, 43, 44, 45]
+                @test_throws ArgumentError monte_carlo_sampling(
+                    MCNewSample(), lattice, model, phases; kb=0.1)
+            end
+
+            field = SiteFieldLatticeHamiltonian(PhaseOnlyHamiltonian(Int[]),
+                                                zeros(num_sites(lattice)), u"eV")
+            means, _, _, _ = monte_carlo_sampling(MCNewSample(), lattice, field, zero_eq)
+            @test means == [8.617333262e-5]
+            empty!(field.base.seeds)
+            means, _, _, _ = monte_carlo_sampling(MCNewSample(), lattice, field, phases; kb=0.1)
+            @test field.base.seeds == [42, 43, 44, 45]
+            @test means == [0.1, 0.1]
+        end
+
         zero_energies, zero_configs, zero_cvs, zero_rates =
             monte_carlo_sampling(MCNewSample(), lattice, calc, zero_eq)
         @test length(zero_energies) == 1
@@ -151,25 +203,13 @@
             lattice_constant=3.947, periodicity=(true, true, false),
             adsorbate_atoms=["O"], coverage=0.0,
             num_nearest_neighbors=0, type_of_sites=["hollow"])
-        namespace = FreeBird.EnergyEval.pydict()
-        FreeBird.EnergyEval.pyimport("builtins").exec(
-            """
-class FreeBirdCountingCalculator:
-    def __init__(self):
-        self.calls = 0
-
-    def get_potential_energy(self, atoms):
-        self.calls += 1
-        return float(len(atoms))
-""", namespace)
-        counting_python_calc = namespace["FreeBirdCountingCalculator"]()
-        counting_calc = PyMLPotential(
-            FreeBird.AbstractPotentials.ASEcalculator(counting_python_calc))
+        calculator = FreeBird.EnergyEval.pyimport("unittest.mock").Mock()
+        calculator.get_potential_energy.return_value = 4.0
+        counting_calc = PyMLPotential(FreeBird.AbstractPotentials.ASEcalculator(calculator))
         null_energies, null_configs, null_accepted = nvt_monte_carlo(
             MCNewSample(), empty_lattice, counting_calc, 300.0,
             Int64(5), Int64(44))
-        @test FreeBird.EnergyEval.pyconvert(
-            Int, counting_python_calc.calls) == 1
+        @test FreeBird.EnergyEval.pyconvert(Int, calculator.get_potential_energy.call_count) == 1
         @test null_accepted == 5
         @test all(==(null_energies[1]), null_energies)
         @test all(iszero(occupied_site_count(config)[1])
@@ -355,8 +395,7 @@ end
         @test d_energies[1] == mean(pr_e)
         @test d_rates[1] == pr_acc / 80
 
-        # AtomicLattice + Python-calculator driver wiring: keep the same
-        # phase-seed contract as the classical lattice overload.
+        # Replay equilibration and production with each energy model.
         atomic = AtomicLattice{1,SquareLattice}(
             lattice_atom="Pd",
             supercell_dimensions=(2, 2, 1),
@@ -372,22 +411,78 @@ end
             FreeBird.AbstractPotentials.ASEcalculator(ase_lj))
         atomic_params = MetropolisMCParameters([300.0];
             equilibrium_steps=12, sampling_steps=16, random_seed=seed)
-        atomic_e, atomic_configs, atomic_cv, atomic_rates =
-            monte_carlo_sampling(MCNewSample(), atomic, calc, atomic_params)
-        _, atomic_eq_configs, _ = nvt_monte_carlo(
-            MCNewSample(), atomic, calc, 300.0, Int64(12), Int64(seed))
-        atomic_pr_e, atomic_pr_configs, atomic_pr_acc = nvt_monte_carlo(
-            MCNewSample(), atomic_eq_configs[end], calc, 300.0,
-            Int64(16), Int64(seed + 1))
-        @test atomic_e[1] == mean(atomic_pr_e)
-        @test isapprox(atomic_cv[1],
-            var(atomic_pr_e) / (8.617333262e-5 * 300.0^2);
-            rtol=8 * eps(Float64), atol=0.0)
-        @test atomic_rates[1] == atomic_pr_acc / 16
-        @test atomic_configs[1].components == atomic_pr_configs[end].components
+        for model in (ham, calc)
+            means, states, cvs, rates = monte_carlo_sampling(MCNewSample(), atomic, model, atomic_params)
+            _, warmup, _ = nvt_monte_carlo(MCNewSample(), atomic, model, 300.0, 12, seed)
+            samples, frames, accepted = nvt_monte_carlo(
+                MCNewSample(), last(warmup), model, 300.0, 16, seed + 1)
+            @test only(means) ≈ mean(samples) rtol=8 * eps(Float64)
+            @test only(states).components == last(frames).components
+            @test only(rates) == accepted / 16
+            @test isapprox(only(cvs), var(BigFloat.(samples)) / (8.617333262e-5 * 300.0^2);
+                           rtol=8 * eps(Float64), atol=0.0)
+        end
 
-        # Atomic lattices use the same zero-equilibration and custom-kb
-        # contract with classical and Python-backed energy models.
+        @testset "AtomicLattice temperature streams" begin
+            # Repeating a block of swaps on two equivalent sites always undoes it.
+            two = AtomicLattice{1,SquareLattice}(
+                lattice_atom="Pd", supercell_dimensions=(2, 1, 2),
+                lattice_constant=3.947, periodicity=(true, true, false),
+                adsorbate_atoms=["H"], components=[[true, false]],
+                num_nearest_neighbors=0, type_of_sites=["ontop"])
+            flat = GenericLatticeHamiltonian(0.0, Float64[], u"eV")
+            @testset "Heat capacity is invariant at fixed energy gap over kBT" begin
+                for t in (1.0, 1e-200, 1e200, 1e307)
+                    field = SiteFieldLatticeHamiltonian(flat, [0.0, t]u"eV")
+                    params = MetropolisMCParameters([t]; equilibrium_steps=0,
+                                                    sampling_steps=200, random_seed=42)
+                    means, _, cvs, _ = monte_carlo_sampling(
+                        MCNewSample(), two, field, params; kb=1.0)
+                    high = round(Int, 200 * (only(means) / t))
+                    @test 0 < high < 200
+                    @test only(cvs) ≈ high * (200 - high) / (200 * 199)
+                end
+            end
+
+            @testset "Heat capacity is independent of the energy zero" begin
+                gap = eps(1000.0)
+                params = MetropolisMCParameters([gap]; equilibrium_steps=0,
+                                                sampling_steps=200, random_seed=42)
+                for offset in (0.0, -1000.0)
+                    base = GenericLatticeHamiltonian(offset, Float64[], u"eV")
+                    field = SiteFieldLatticeHamiltonian(base, [0.0, gap]u"eV")
+                    _, states, _ = nvt_monte_carlo(
+                        MCNewSample(), two, field, gap, 200, params.random_seed + 1; kb=1.0)
+                    high = count(state -> is_occupied(state, 2), states)
+                    _, _, cvs, _ = monte_carlo_sampling(
+                        MCNewSample(), two, field, params; kb=1.0)
+                    @test 0 < high < 200
+                    @test only(cvs) ≈ high * (200 - high) / (200 * 199)
+                end
+            end
+
+            for model in (flat, calc), eq in (0, 2)
+                temperatures = [300.0, 310.0, 320.0, 330.0]
+                ladder = MetropolisMCParameters(temperatures;
+                    equilibrium_steps=eq, sampling_steps=2, random_seed=seed)
+                _, snapshots, _, _ = monte_carlo_sampling(MCNewSample(), two, model, ladder)
+                current = two
+                for (i, temperature) in enumerate(temperatures)
+                    start = seed + 2 * (i - 1)
+                    if eq > 0
+                        _, states, _ = nvt_monte_carlo(MCNewSample(), current, model,
+                                                       temperature, eq, start)
+                        current = last(states)
+                    end
+                    _, states, _ = nvt_monte_carlo(MCNewSample(), current, model,
+                                                   temperature, 2, start + 1)
+                    current = last(states)
+                    @test snapshots[i].components == current.components
+                end
+            end
+        end
+
+        # With no equilibration, the production run should use seed + 1 and the supplied kb.
         classical_zero_eq = MetropolisMCParameters([300.0];
             equilibrium_steps=0, sampling_steps=16, random_seed=seed)
         classical_e, classical_configs, classical_cv, classical_rates =
@@ -397,9 +492,10 @@ end
             nvt_monte_carlo(
                 MCNewSample(), atomic, ham, 300.0, Int64(16),
                 Int64(seed + 1); kb=1.0)
-        @test classical_e[1] == mean(classical_pr_e)
-        @test isapprox(classical_cv[1], var(classical_pr_e) / 300.0^2;
-            rtol=8 * eps(Float64), atol=0.0)
+        # One adsorbate contributes only the on-site energy at every step.
+        @test all(==(-0.04), classical_pr_e)
+        @test classical_e[1] == -0.04
+        @test iszero(classical_cv[1])
         @test classical_rates[1] == classical_pr_acc / 16
         @test classical_configs[1].components ==
               classical_pr_configs[end].components
@@ -422,4 +518,33 @@ end
         @test r1 == r2
         @test ls1.walkers[1].configuration.position == ls2.walkers[1].configuration.position
     end
+end
+
+@testset "Uphill moves in a two-site adsorption model" begin
+    lattice = AtomicLattice{1,SquareLattice}(
+        lattice_atom="Pd", supercell_dimensions=(2, 1, 1),
+        lattice_constant=3.947, periodicity=(true, true, false),
+        adsorbate_atoms=["H"], components=[[true, false]],
+        num_nearest_neighbors=0, type_of_sites=["ontop"])
+    ns = FreeBird.EnergyEval.pydict()
+    FreeBird.EnergyEval.pyimport("builtins").exec("""
+class TwoSite:
+    def get_potential_energy(self, atoms):
+        return float(atoms.positions[-1, 0] > 1)
+""", ns)
+    model = PyMLPotential(FreeBird.AbstractPotentials.ASEcalculator(ns["TwoSite"]()))
+
+    # A 1 eV uphill proposal has acceptance exp(-1000), zero in Float64.
+    cold, states, accepted = nvt_monte_carlo(
+        MCNewSample(), lattice, model, 0.001, 200, 42; kb=1.0)
+    @test all(iszero, cold)
+    @test all(s -> s.components[1] == [true, false], states)
+    @test accepted < length(cold)
+
+    # At this temperature exp(-1e-20) rounds to one. Check both sites are reached.
+    hot, states, accepted = nvt_monte_carlo(
+        MCNewSample(), lattice, model, 1e20, 200, 42; kb=1.0)
+    @test extrema(hot) == (0.0, 1.0)
+    @test accepted == length(hot)
+    @test all(e == Float64(s.components[1][2]) for (e, s) in zip(hot, states))
 end

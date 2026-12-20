@@ -184,12 +184,14 @@ Fundamentally, using other MLIPs follows the same procedure as above. Be aware o
 
 ## Lattice sampling on an `AtomicLattice`
 
-A `PyMLPotential` can evaluate configurations of an [`AtomicLattice`](@ref).
-FreeBird turns each site-occupancy pattern into the corresponding ASE
-structure before asking the calculator for its energy.
+FreeBird builds an ASE frame from the site occupations of an
+[`AtomicLattice`](@ref) and passes it to the calculator wrapped by
+`PyMLPotential`. The calculator must support every element in the slab and
+return a finite total energy in eV.
 
-This example performs a short fixed-particle-number Monte Carlo calculation
-for one oxygen atom on a 2×2 Pd(100) surface:
+The example below samples one oxygen atom on a 2×2 Pd(100) surface at 300 K.
+The four hollow sites are equivalent by symmetry, so you should obtain
+nearly the same energy for all four positions.
 
 ```julia
 using FreeBird
@@ -220,28 +222,24 @@ energies, configurations, heat_capacities, acceptance_rates =
     monte_carlo_sampling(MCNewSample(), lattice, mlp, params)
 ```
 
-`MCNewSample` moves the adsorbate between lattice sites while keeping its
-particle count fixed. Fixed-composition exact enumeration, fixed-N nested
-sampling, and Wang–Landau sampling can use the same lattice and potential.
-Multi-species lattices are also supported when the underlying calculator can
-evaluate every listed element.
+`MCNewSample` keeps each species count fixed. The example skips neighbor
+construction because the calculator evaluates the entire slab. Choose at
+least one shell for moves that use first neighbors, such as contact-biased
+insertion.
 
-The third entry of `supercell_dimensions` is the number of substrate layers,
-not a vacuum thickness. Converge the layer count for the property of interest,
-and validate or relax `adsorbate_height` for the selected substrate, site,
-adsorbate, and potential. The constructor applies one height to every species
-and does not perform structural relaxation.
+| Calculation | Adsorbate species |
+| --- | --- |
+| Exact enumeration at fixed composition | One or more |
+| Fixed-composition Metropolis or nested sampling | One or more |
+| Wang–Landau sampling at fixed composition | One or more |
+| Grand-canonical nested sampling | One |
 
-The example uses double precision because Monte Carlo decisions depend on
-energy differences between configurations. Single precision can be faster, but
-should be treated as an explicit performance tradeoff and checked against a
-double-precision run.
+The last entry of `supercell_dimensions` counts substrate layers. Check
+convergence with slab thickness and validate `adsorbate_height` for the
+selected surface and adsorbates. FreeBird places every species at the same
+height and performs no structural relaxation.
 
-MLIP lattice moves evaluate the complete atomic structure for every changed
-proposal, so calculations can be much slower than a lattice Hamiltonian.
-During each temperature run, the sampler stores an independent ASE frame at
-every step, so peak memory grows with both slab size and step count.
-Start with a small surface and short run when checking a new model. For lattice
-sampling, use `MLattice` with a `ClassicalHamiltonian` when no
-explicit atomic structure is needed; a `PyMLPotential` lattice calculation
-requires an `AtomicLattice`.
+With `PyMLPotential`, FreeBird evaluates the energy of the slab and adsorbates
+each time the occupations change. In this example, `monte_carlo_sampling`
+keeps the final configuration at 300 K. Use `nvt_monte_carlo` to keep an
+independent ASE frame at each step.

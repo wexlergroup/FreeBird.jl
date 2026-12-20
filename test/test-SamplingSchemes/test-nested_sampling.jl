@@ -790,14 +790,17 @@
                 mc_steps=4, energy_perturbation=1e-9,
                 allowed_fail_count=100, random_seed=20261001)
 
-            _, _, updated_liveset, _ = nested_sampling_step!(
-                liveset, params, MCRandomWalkClone())
-
-            @test all(isfinite(w.energy.val) for w in updated_liveset.walkers)
-            @test [occupied_site_count(w.configuration)
-                   for w in updated_liveset.walkers] == counts_before
-            @test all(w.configuration isa AtomicLattice{1,SquareLattice}
-                      for w in updated_liveset.walkers)
+            Random.seed!(params.random_seed)
+            iter, _, updated, _ = nested_sampling_step!(liveset, params, MCRandomWalkClone())
+            walkers = updated.walkers
+            @test iter === 1 && all(w -> w.iter == 1, walkers)
+            @test [occupied_site_count(w.configuration) for w in walkers] == counts_before
+            @test all(w.configuration isa AtomicLattice{1,SquareLattice} for w in walkers)
+            @test all(!AbstractWalkers.pyis(w.configuration.ase_lattice,
+                                           last(walkers).configuration.ase_lattice)
+                      for w in walkers[1:end-1])
+            @test all(abs(w.energy - interacting_energy(w.configuration, potential)) <=
+                      params.energy_perturbation * u"eV" for w in walkers)
         end
     end
 

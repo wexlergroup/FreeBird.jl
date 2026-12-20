@@ -1,3 +1,7 @@
+struct ExternalWLLattice <: AbstractLattice end
+FreeBird.SamplingSchemes.wang_landau(::ExternalWLLattice, ::AbstractPotential,
+                                     ::WangLandauParameters) = :external
+
 @testset "wang_landau.jl tests" begin
     @testset "wang_landau function tests" begin
 
@@ -108,6 +112,27 @@
         @test SamplingSchemes.get_bin_index(0.0, bins) == 2  # Edge case: exact boundary, put in bin 2
     end
 
+    @testset "AtomicLattice representative energies" begin
+        lattice = AtomicLattice{1,SquareLattice}(
+            lattice_atom="Pd", supercell_dimensions=(2, 1, 1),
+            lattice_constant=3.947, periodicity=(true, true, false),
+            adsorbate_atoms=["O"], components=[[true, false]],
+            num_nearest_neighbors=0, type_of_sites=["hollow"])
+        grid = [0.0, 0.25, 1.0]
+        @test SamplingSchemes._lattice_bin_index(lattice, 0.0, [-1.0, -0.0]) == 2
+        for (energy, index) in zip([0.0, 0.125, 0.25, 0.625, 0.75, 1.0], [1, 1, 2, 2, 3, 3])
+            @test SamplingSchemes._lattice_bin_index(lattice, energy, grid) == index
+        end
+
+        # A single adsorbate has two distinct, equally degenerate energies.
+        base = GenericLatticeHamiltonian(0.0, Float64[], u"eV")
+        h = SiteFieldLatticeHamiltonian(base, [0.0, 1.0], u"eV")
+        params = WangLandauParameters(num_steps=100, f_min=2.0,
+            energy_min=0.0, energy_max=1.0, num_energy_bins=2, random_seed=42)
+        _, _, _, entropy, _ = wang_landau(lattice, h, params)
+        @test all(>(0), entropy)
+    end
+
     @testset "AtomicLattice lower energy boundary" begin
         lattice = AtomicLattice{1,SquareLattice}(
             lattice_atom="Pd", surface=:fcc100,
@@ -136,7 +161,7 @@
         end
         for (field, values) in ((:num_steps, (0, -1)), (:max_iter, (-1,)),
                                (:flatness_criterion, (-0.1, 1.0, NaN, Inf)),
-                               (:f_initial, (0.0, 1.0, NaN, Inf)),
+                               (:f_initial, (0.0, 1.0, 1.5, parameters.f_min, NaN, Inf)),
                                (:f_min, (0.0, 1.0, NaN, Inf)))
             for value in values
                 invalid = deepcopy(parameters)
@@ -148,14 +173,27 @@
             num_steps=1, f_min=2.0, energy_min=0.0,
             energy_max=1.0, num_energy_bins=2, max_iter=0)
         @test_throws ArgumentError wang_landau(lattice, h, outside_window)
-        namespace = FreeBird.EnergyEval.pydict()
-        FreeBird.EnergyEval.pyimport("builtins").exec("""
-class FreeBirdNonfiniteWLCalculator:
-    def get_potential_energy(self, atoms): return float('nan')
-""", namespace)
-        nonfinite = PyMLPotential(FreeBird.AbstractPotentials.ASEcalculator(
-            namespace["FreeBirdNonfiniteWLCalculator"]()))
+        bad = FreeBird.EnergyEval.pyimport("unittest.mock").Mock()
+        bad.get_potential_energy.return_value = NaN
+        nonfinite = PyMLPotential(FreeBird.AbstractPotentials.ASEcalculator(bad))
         @test_throws DomainError wang_landau(lattice, nonfinite, parameters)
+        @test wang_landau(ExternalWLLattice(), nonfinite, parameters) == :external
+
+        # Empty-site swaps still update the entropy without another ASE call.
+        empty_lattice = deepcopy(lattice)
+        fill!(empty_lattice.components[1], false)
+        calculator = FreeBird.EnergyEval.pyimport("unittest.mock").Mock()
+        calculator.get_potential_energy.return_value = -0.04
+        model = PyMLPotential(FreeBird.AbstractPotentials.ASEcalculator(calculator))
+        _, _, _, entropy, _ = wang_landau(empty_lattice, model, parameters)
+        @test FreeBird.EnergyEval.pyconvert(Int, calculator.get_potential_energy.call_count) == 1
+        @test entropy[1] ≈ parameters.num_steps * log(parameters.f_initial)
+
+        for T in (Int, Float32)
+            onsite = GenericLatticeHamiltonian(zero(T) * u"eV", T[] * u"eV")
+            _, _, _, entropy, _ = wang_landau(lattice, onsite, outside_window)
+            @test entropy[1] > 0
+        end
     end
 
     if isfile("entropy.csv")

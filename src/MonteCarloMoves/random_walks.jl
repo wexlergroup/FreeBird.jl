@@ -415,14 +415,15 @@ function _refresh_carried_offset!(walker::LatticeWalker, raw, offset, u::Float64
 end
 
 """
-    MC_random_walk!(n_steps::Int, lattice::LatticeWalker, energy_model, emax::Float64; energy_perturb::Float64=0.0, incremental::Bool=false, perturbation_mode::Symbol=:per_proposal)
+    MC_random_walk!(n_steps::Int, lattice::LatticeWalker, h, emax::Float64; energy_perturb::Float64=0.0, incremental::Bool=false, perturbation_mode::Symbol=:per_proposal)
 
 Perform a Monte Carlo random walk on the lattice system.
 
 # Arguments
 - `n_steps::Int`: The number of Monte Carlo steps to perform.
 - `lattice::LatticeWalker`: The walker to perform the random walk on.
-- `h`: A `ClassicalHamiltonian`, or a `PyMLPotential` for an `AtomicLattice`.
+- `h::ClassicalHamiltonian`: The lattice gas Hamiltonian.
+  For an `AtomicLattice`, `h` can also be a `PyMLPotential`.
 - `emax::Float64`: The maximum energy allowed for accepting a move.
 - `energy_perturb::Float64=0.0`: The energy perturbation used to make degenerate configurations distinguishable.
 - `incremental::Bool=false`: Opt-in incremental energy evaluation (default
@@ -440,6 +441,9 @@ Perform a Monte Carlo random walk on the lattice system.
   order, so same-seed trajectories are not digit-identical to the default
   and accept/reject decisions near the ceiling can differ; flipping the
   default is deliberately out of scope.
+  For an `AtomicLattice` with a `GenericLatticeHamiltonian` or
+  `MLatticeHamiltonian{1}`, the walk checks geometry and occupations on
+  entry. The O(z) cost applies to the local pair sum for each flip.
 - `perturbation_mode::Symbol=:per_proposal`: How the tie-breaking
   perturbation enters the ceiling test. `:per_proposal` (the default, the
   shipped arithmetic and random stream) adds a new perturbation to every
@@ -514,10 +518,7 @@ function MC_random_walk!(n_steps::Int,
             hop_to = rand(eachindex(config.components[1]))
             was_null = config.components[1][hop_from] == config.components[1][hop_to]
             if !was_null
-                step_delta = site_flip_delta(config, h, hop_from)
-                AbstractWalkers._set_lattice_occupied!(config, hop_from, !config.components[1][hop_from])
-                step_delta += site_flip_delta(config, h, hop_to)
-                AbstractWalkers._set_lattice_occupied!(config, hop_to, !config.components[1][hop_to])
+                step_delta = _apply_swap_delta!(config, h, hop_from, hop_to)
             end
         else
             # In-place proposal: the hop-pair walk mutates the live configuration
@@ -565,13 +566,14 @@ function MC_random_walk!(n_steps::Int,
 end
 
 """
-    MC_new_sample!(lattice::LatticeWalker, energy_model, emax::Float64; energy_perturb::Float64=0.0)
+    MC_new_sample!(lattice::LatticeWalker, h, emax::Float64; energy_perturb::Float64=0.0)
 
 Generate a new sample for the lattice system.
 
 # Arguments
 - `lattice::LatticeWalker`: The walker to generate a new sample for.
-- `h`: A `ClassicalHamiltonian`, or a `PyMLPotential` for an `AtomicLattice`.
+- `h::ClassicalHamiltonian`: The Hamiltonian containing the on-site and nearest-neighbor interaction energies.
+  For an `AtomicLattice`, `h` can also be a `PyMLPotential`.
 - `emax::Float64`: The maximum energy allowed for accepting a move.
 - `energy_perturb::Float64=0.0`: The energy perturbation used to make degenerate configurations distinguishable.
 
@@ -610,13 +612,14 @@ function MC_new_sample!(lattice::LatticeWalker{C},
 end
 
 """
-    MC_rejection_sampling!(lattice::LatticeWalker, energy_model, emax::Float64; energy_perturb::Float64=0.0, max_iter=10_000)
+    MC_rejection_sampling!(lattice::LatticeWalker, h, emax::Float64; energy_perturb::Float64=0.0, max_iter=10_000)
 
 Perform a Monte Carlo rejection sampling on the lattice system.
 
 # Arguments
 - `lattice::LatticeWalker`: The walker to perform the rejection sampling on.
-- `h`: A `ClassicalHamiltonian`, or a `PyMLPotential` for an `AtomicLattice`.
+- `h::ClassicalHamiltonian`: The Hamiltonian containing the on-site and nearest-neighbor interaction energies.
+  For an `AtomicLattice`, `h` can also be a `PyMLPotential`.
 - `emax::Float64`: The maximum energy allowed for accepting a move.
 - `energy_perturb::Float64=0.0`: The energy perturbation used to make degenerate configurations distinguishable.
 - `max_iter::Int=10_000`: The maximum number of iterations to perform.
@@ -707,15 +710,14 @@ end
 
 function generate_random_new_lattice_sample!(lattice::AtomicLattice{C}) where C
     AbstractWalkers._validate_atomic_components(lattice)
-    counts = sum.(lattice.components)
+    counts = occupied_site_count(lattice)
     foreach(component -> fill!(component, false), lattice.components)
     available = collect(1:num_sites(lattice))
     for c in 1:C
         chosen = sample(available, counts[c], replace=false, ordered=true)
         lattice.components[c][chosen] .= true
-        filter!(site -> site ∉ chosen, available)
+        c < C && filter!(site -> !lattice.components[c][site], available)
     end
-    lattice.ase_dirty = true
     return lattice
 end
 
@@ -764,18 +766,11 @@ copy-free kernels can revert a rejected proposal. The conditional exchange
 applied for a drawn pair is an involution, so replaying the pair through
 `_lattice_walk_apply!` reverts the step exactly.
 """
-function _lattice_walk_draw!(lattice::SLattice)
+function _lattice_walk_draw!(lattice::Union{SLattice,AtomicLattice})
     # pick a random site to hop from
     hop_from = rand(eachindex(lattice.components[1]))
     # pick a random site to hop to (can be the same as hop_from)
     hop_to = rand(eachindex(lattice.components[1]))
-    _lattice_walk_apply!(lattice, hop_from, hop_to)
-    return hop_from, hop_to
-end
-
-function _lattice_walk_draw!(lattice::AtomicLattice)
-    hop_from = rand(1:num_sites(lattice))
-    hop_to = rand(1:num_sites(lattice))
     _lattice_walk_apply!(lattice, hop_from, hop_to)
     return hop_from, hop_to
 end
@@ -894,15 +889,17 @@ end
 
 
 """
-    MC_cluster_walk!(n_steps::Int, lattice::LatticeWalker{C}, energy_model, emax::Float64, cluster_p::Float64; energy_perturb::Float64=0.0, perturbation_mode::Symbol=:per_proposal)
+    MC_cluster_walk!(n_steps::Int, lattice::LatticeWalker{C}, h, emax::Float64, cluster_p::Float64; energy_perturb::Float64=0.0, perturbation_mode::Symbol=:per_proposal)
 
 Perform a sequence of geometric cluster moves on the lattice system, accepting each if `E < emax`.
 
 # Arguments
 - `n_steps::Int`: The number of cluster move attempts to perform.
 - `lattice::LatticeWalker{C}`: The walker to perform cluster moves on.
-- `h`: A `ClassicalHamiltonian`, or a `PyMLPotential` for an `AtomicLattice`.
+- `h::ClassicalHamiltonian`: The lattice Hamiltonian.
+  For an `AtomicLattice`, `h` can also be a `PyMLPotential`.
 - `emax::Float64`: The maximum energy allowed for accepting a move (dimensionless).
+  For an `AtomicLattice`, give the numerical value in eV.
 - `cluster_p::Float64`: The growth probability for BFS cluster construction.
 - `energy_perturb::Float64=0.0`: Energy perturbation to break degeneracies.
 - `perturbation_mode::Symbol=:per_proposal`: `:per_proposal` (the default,
@@ -971,11 +968,31 @@ end
 # Grand-canonical move primitives
 # ======================================================================
 
-# Ordinary lattice evaluation has no extra exception-handling path.
+# The first flip is already live when the second delta is evaluated.
+@inline function _apply_swap_delta!(config, h, from, to)
+    occupied = config.components[1][from]
+    delta = EnergyEval._walk_flip_delta(config, h, from)
+    config.components[1][from] = !occupied
+    delta += _post_flip_delta(config, h, to, from)
+    config.components[1][to] = occupied
+    return delta
+end
+
+@inline _post_flip_delta(config::AbstractLattice, h, site, flipped) =
+    site_flip_delta(config, h, site)
+
+function _post_flip_delta(config::AtomicLattice, h, site, flipped)
+    try
+        return EnergyEval._walk_flip_delta(config, h, site)
+    catch
+        set_occupied!(config, flipped, !is_occupied(config, flipped))
+        rethrow()
+    end
+end
+
 @inline _lattice_proposal_energy(config::AbstractLattice, h, revert!, args...) =
     interacting_energy(config, h)
 
-"""Restore an AtomicLattice proposal if its energy evaluation fails."""
 function _lattice_proposal_energy(config::AtomicLattice, h, revert!, args...)
     try
         return interacting_energy(config, h)
@@ -985,22 +1002,15 @@ function _lattice_proposal_energy(config::AtomicLattice, h, revert!, args...)
     end
 end
 
-_check_lattice_energy_model(::AbstractLattice, ::ClassicalHamiltonian) = nothing
-function _check_lattice_energy_model(lattice::AtomicLattice,
-                                     ::ClassicalHamiltonian)
-    AbstractWalkers._validate_atomic_components(lattice)
+function _check_lattice_energy_model(lattice::AbstractLattice, h)
+    if lattice isa AtomicLattice
+        AbstractWalkers._validate_atomic_components(lattice)
+    elseif h isa PyMLPotential
+        throw(ArgumentError(
+            "PyMLPotential lattice sampling requires an AtomicLattice " *
+            "configuration; got $(typeof(lattice))"))
+    end
     return nothing
-end
-function _check_lattice_energy_model(lattice::AtomicLattice,
-                                     ::PyMLPotential)
-    AbstractWalkers._validate_atomic_components(lattice)
-    return nothing
-end
-function _check_lattice_energy_model(lattice::AbstractLattice,
-                                     ::PyMLPotential)
-    throw(ArgumentError(
-        "PyMLPotential lattice sampling requires an AtomicLattice " *
-        "configuration; got $(typeof(lattice))"))
 end
 
 """
@@ -1030,7 +1040,6 @@ function random_microstate!(lattice::AtomicLattice{C}; p::Float64=0.5) where C
     for site in 1:num_sites(lattice)
         rand() < p && (lattice.components[rand(1:C)][site] = true)
     end
-    lattice.ase_dirty = true
     return lattice
 end
 
@@ -1088,19 +1097,10 @@ end
 function lattice_insert_particle!(lattice::AtomicLattice{C}, component::Int=1) where C
     AbstractWalkers._validate_atomic_components(lattice)
     checkbounds(lattice.components, component)
-    n_empty = num_sites(lattice) - sum(sum, lattice.components)
+    occupied = _site_occupations(lattice)
+    n_empty = length(occupied) - count(occupied)
     n_empty == 0 && return false, lattice, 0
-    rank = rand(1:n_empty)
-    site = 0
-    for candidate in 1:num_sites(lattice)
-        if all(c -> !is_occupied(lattice, candidate, c), 1:C)
-            rank -= 1
-            if rank == 0
-                site = candidate
-                break
-            end
-        end
-    end
+    site = _rand_site(occupied, false, n_empty)
     set_occupied!(lattice, site, true, component)
     return true, lattice, site
 end
@@ -1141,8 +1141,11 @@ function lattice_delete_particle!(lattice::AtomicLattice{C}, component::Int=1) w
     return true, lattice, site
 end
 
+_site_occupations(lattice::SLattice) = lattice.components[1]
+_site_occupations(lattice::AtomicLattice) = reduce((a, b) -> a .| b, lattice.components)
+
 """
-    lattice_biased_sites(lattice::AtomicLattice; predicate::Symbol=:contact, shells::Int=1)
+    lattice_biased_sites(lattice::Union{SLattice,AtomicLattice}; predicate::Symbol=:contact, shells::Int=1)
 
 Return the indices of empty sites selected by an occupancy predicate over
 neighbor shells `1:shells`:
@@ -1150,6 +1153,7 @@ neighbor shells `1:shells`:
 - `:contact`: empty sites with at least one occupied neighbor.
 - `:cavity`: empty sites with no occupied neighbor.
 
+For an `AtomicLattice`, an adsorbate of any species counts as occupied.
 For fixed `shells` the two predicates partition the empty sites:
 `length(contact set) + length(cavity set) == M - N`. Neighbor lists carrying
 periodic-image multiplicity (the same neighbor listed more than once) work
@@ -1161,7 +1165,7 @@ Useful as a nested-sampling observable, e.g.
 Throws `ArgumentError` for an unknown predicate, `shells < 1`, or `shells`
 exceeding the lattice's neighbor-shell count.
 """
-function lattice_biased_sites(lattice::AtomicLattice; predicate::Symbol=:contact, shells::Int=1)
+function lattice_biased_sites(lattice::Union{SLattice,AtomicLattice}; predicate::Symbol=:contact, shells::Int=1)
     if predicate !== :contact && predicate !== :cavity
         throw(ArgumentError("unknown predicate :$predicate; expected :contact or :cavity"))
     end
@@ -1176,46 +1180,7 @@ function lattice_biased_sites(lattice::AtomicLattice; predicate::Symbol=:contact
             "lattice provides only $n_shells (= length(cutoff_radii)); " *
             "extend cutoff_radii so every counted shell exists"))
     end
-    n_components = num_lattice_components(lattice)
-    occupied_at(site) = any(c -> is_occupied(lattice, site, c), 1:n_components)
-    sites = Int[]
-    for site in 1:num_sites(lattice)
-        occupied_at(site) && continue
-        has_occupied_neighbor = false
-        for shell in 1:shells
-            for nb in neighbors[site][shell]
-                if occupied_at(nb)
-                    has_occupied_neighbor = true
-                    break
-                end
-            end
-            has_occupied_neighbor && break
-        end
-        if predicate === :contact ? has_occupied_neighbor : !has_occupied_neighbor
-            push!(sites, site)
-        end
-    end
-    return sites
-end
-
-# Single-component specialization avoids component-dispatch overhead in this hot path.
-function lattice_biased_sites(lattice::SLattice;
-                              predicate::Symbol=:contact, shells::Int=1)
-    if predicate !== :contact && predicate !== :cavity
-        throw(ArgumentError("unknown predicate :$predicate; expected :contact or :cavity"))
-    end
-    if shells < 1
-        throw(ArgumentError("shells must be >= 1, got $shells"))
-    end
-    neighbors = lattice.neighbors
-    n_shells = isempty(neighbors) ? 0 : length(neighbors[1])
-    if shells > n_shells
-        throw(ArgumentError(
-            "the biased-site predicate spans $shells neighbor shells but the " *
-            "lattice provides only $n_shells (= length(cutoff_radii)); " *
-            "extend cutoff_radii so every counted shell exists"))
-    end
-    occ = lattice.components[1]
+    occ = _site_occupations(lattice)
     sites = Int[]
     for site in eachindex(occ)
         occ[site] && continue
@@ -1289,10 +1254,11 @@ attempt.
 # Arguments
 - `n_steps::Int`: Number of MCMC steps.
 - `lattice::LatticeWalker{1}`: The walker (single component).
-- `h`: A `ClassicalHamiltonian`, or a `PyMLPotential` when the walker contains
-  an `AtomicLattice`.
+- `h::ClassicalHamiltonian`: The lattice Hamiltonian.
+  For an `AtomicLattice`, `h` can also be a `PyMLPotential`.
 - `omega_max::Float64`: Upper bound on grand potential Ω = E − μN (unitless).
 - `mu::Float64`: Chemical potential (unitless, in same energy units as Hamiltonian).
+  For an `AtomicLattice`, give both `omega_max` and `mu` in eV.
 - `p_move::Float64=0.5`: Probability of a fixed-N move.
 - `p_insert::Float64=0.25`: Probability of an insertion move.
 - `energy_perturb::Float64=0.0`: Energy perturbation for degeneracy breaking.
@@ -1323,6 +1289,9 @@ attempt.
   re-anchors the accumulator. The default is draw-count and digit identical
   to the shipped arithmetic; the delta path accumulates in a different
   floating-point order, so same-seed trajectories differ from the default.
+  For an `AtomicLattice` with a `GenericLatticeHamiltonian` or
+  `MLatticeHamiltonian{1}`, the walk checks geometry and occupations on
+  entry. The O(z) cost applies to the local pair sum for each flip.
 - `swap_mode::Symbol=:uniform_pair`: Local-swap proposal distribution.
   `:uniform_pair` keeps the shipped uniform site-pair draw (equal-occupancy
   pairs are accepted no-ops, counted by the `swap_null_*` subset counters);
@@ -1508,10 +1477,7 @@ function MC_grand_canonical_walk!(n_steps::Int,
                     hop_to = _rand_site(config.components[1], false,
                                         length(config.components[1]) - n)
                     if use_deltas
-                        step_delta = site_flip_delta(config, h, hop_from)
-                        AbstractWalkers._set_lattice_occupied!(config, hop_from, false)
-                        step_delta += site_flip_delta(config, h, hop_to)
-                        AbstractWalkers._set_lattice_occupied!(config, hop_to, true)
+                        step_delta = _apply_swap_delta!(config, h, hop_from, hop_to)
                     else
                         _lattice_walk_apply!(config, hop_from, hop_to)
                     end
@@ -1524,10 +1490,7 @@ function MC_grand_canonical_walk!(n_steps::Int,
                     hop_from = rand(eachindex(config.components[1]))
                     hop_to = rand(eachindex(config.components[1]))
                     if config.components[1][hop_from] != config.components[1][hop_to]
-                        step_delta = site_flip_delta(config, h, hop_from)
-                        AbstractWalkers._set_lattice_occupied!(config, hop_from, !config.components[1][hop_from])
-                        step_delta += site_flip_delta(config, h, hop_to)
-                        AbstractWalkers._set_lattice_occupied!(config, hop_to, !config.components[1][hop_to])
+                        step_delta = _apply_swap_delta!(config, h, hop_from, hop_to)
                     else
                         was_null = true
                     end
@@ -1555,38 +1518,32 @@ function MC_grand_canonical_walk!(n_steps::Int,
                 biased_set = lattice_biased_sites(config;
                                                   predicate=bias_predicate,
                                                   shells=bias_shells)
-                if rand() < p_bias
-                    insert_biased_attempted += 1
-                    if isempty(biased_set)
-                        continue        # null proposal: counted, no further draws
-                    end
-                    insert_site = rand(biased_set)
-                    insert_from_biased = true
-                else
-                    # Uniform sub-channel: the same single site draw as
-                    # lattice_insert_particle!, inlined to capture the site
-                    # for the composite density (keep in lockstep with it)
-                    insert_uniform_attempted += 1
+            end
+            # Skip the extra random draw when biased insertion is disabled.
+            insert_from_biased = p_bias > 0.0 && rand() < p_bias
+            if insert_from_biased
+                insert_biased_attempted += 1
+                isempty(biased_set) && continue
+                insert_site = rand(biased_set)
+                config.components[1][insert_site] = true
+            else
+                # Choose an empty site uniformly, as in `lattice_insert_particle!`.
+                # We already checked the AtomicLattice at the start of the walk.
+                if p_bias > 0.0 || config isa AtomicLattice{1}
                     insert_site = _rand_site(config.components[1], false,
                                              length(config.components[1]) - n)
-                    insert_from_biased = false
-                end
-                AbstractWalkers._set_lattice_occupied!(config, insert_site, true)
-            else
-                # p_bias == 0: no sub-channel draw; lattice_insert_particle!
-                # draws the site exactly once
-                success, _, insert_site = lattice_insert_particle!(config)
-                if !success
-                    continue
+                    config.components[1][insert_site] = true
+                else
+                    success, _, insert_site = lattice_insert_particle!(config)
+                    success || continue
                 end
                 insert_uniform_attempted += 1
-                insert_from_biased = false
             end
             u_mh = rand()               # the Metropolis uniform, drawn with the proposal
             if use_deltas
                 # Post-flip delta by exact sign symmetry: the back-flip delta
                 # is the exact floating-point negation of the applied one
-                step_delta = -site_flip_delta(config, h, insert_site)
+                step_delta = -_post_flip_delta(config, h, insert_site, insert_site)
             end
             move_type = :insert
         else
@@ -1595,12 +1552,11 @@ function MC_grand_canonical_walk!(n_steps::Int,
             if n == 0 || p_delete <= 0.0
                 continue                # guard skip: not counted as an attempt
             end
-            if p_bias > 0.0
-                # Inlined uniform deletion (the same single site draw as
-                # lattice_delete_particle!) to capture the vacated site
-                # for the reverse composite density (keep in lockstep)
+            if p_bias > 0.0 || config isa AtomicLattice{1}
+                # Record which site was vacated so we can calculate the probability
+                # of reinserting the particle there.
                 deleted_site = _rand_site(config.components[1], true, n)
-                AbstractWalkers._set_lattice_occupied!(config, deleted_site, false)
+                config.components[1][deleted_site] = false
             else
                 success, _, deleted_site = lattice_delete_particle!(config)
                 if !success
@@ -1611,7 +1567,7 @@ function MC_grand_canonical_walk!(n_steps::Int,
             if use_deltas
                 # Post-flip delta by exact sign symmetry (see the insertion
                 # branch)
-                step_delta = -site_flip_delta(config, h, deleted_site)
+                step_delta = -_post_flip_delta(config, h, deleted_site, deleted_site)
             end
             delete_attempted += 1
             move_type = :delete
@@ -1750,9 +1706,9 @@ recorded site back. No random draws.
     elseif move_type == :cluster
         _apply_cluster_pairs!(config, cluster_pairs)
     elseif move_type == :insert
-        AbstractWalkers._set_lattice_occupied!(config, insert_site, false)
+        config.components[1][insert_site] = false
     else # :delete
-        AbstractWalkers._set_lattice_occupied!(config, deleted_site, true)
+        config.components[1][deleted_site] = true
     end
     return config
 end

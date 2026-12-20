@@ -858,7 +858,6 @@
             adsorbate_atoms=["O"], coverage=0.0,
             num_nearest_neighbors=2, type_of_sites=["hollow"])
         atomic.components[1][[1, 2, 6, 11]] .= true
-        atomic.ase_dirty = true
         pair = GenericLatticeHamiltonian(-0.04, [-0.01, -0.0025], u"eV")
         single_component_matrix = MLatticeHamiltonian(1, [pair])
 
@@ -933,6 +932,92 @@
                   exact_liveset.walkers)
     end
 
+    @testset "AtomicLattice bond counts and signed removal energies" begin
+        # The two periodic O–H bonds each contribute 7 eV.
+        binary = AtomicLattice{2,SquareLattice}(
+            lattice_atom="Pd", supercell_dimensions=(1, 2, 1),
+            lattice_constant=4.0, periodicity=(true, true, false),
+            adsorbate_atoms=["O", "H"], components=[1, 1],
+            num_nearest_neighbors=1, image_multiplicity=true, type_of_sites=["ontop"])
+        for T in (Float64, Float32, Int8)
+            like = GenericLatticeHamiltonian(T(0) * u"eV", [T(0)] * u"eV")
+            unlike = GenericLatticeHamiltonian(T(0) * u"eV", [T(7)] * u"eV")
+            h = MLatticeHamiltonian(2, [like, unlike, like])
+            @test interacting_energy(binary, h) == 14u"eV"
+        end
+
+        # Eighteen 0.6 eV bonds exceed Int64 when expressed in attoelectronvolts.
+        full = AtomicLattice{1,SquareLattice}(
+            lattice_atom="Pd", supercell_dimensions=(3, 3, 1),
+            lattice_constant=4.0, periodicity=(true, true, false),
+            adsorbate_atoms=["O"], coverage=1.0,
+            num_nearest_neighbors=1, type_of_sites=["hollow"])
+        h = GenericLatticeHamiltonian(0u"aeV", [600_000_000_000_000_000u"aeV"])
+        before = interacting_energy(full, h)
+        delta = site_flip_delta(full, h, 1)
+        @test before ≈ 10.8u"eV"
+        @test delta ≈ -2.4u"eV"
+        set_occupied!(full, 1, false)
+        @test interacting_energy(full, h) == before + delta
+
+        for (T, n, shells, onsite, pair, total, delta) in (
+                (UInt, 3, 1, 0, 1, 18, -4),
+                (Float16, 16, 3, 0, 1, 1536, -12),
+                (Float32, 32, 1, -0.2, 0.1, 0, -0.2))
+            lattice = AtomicLattice{1,SquareLattice}(
+                lattice_atom="Pd", supercell_dimensions=(n, n, 1),
+                lattice_constant=4.0, periodicity=(true, true, false),
+                adsorbate_atoms=["O"], coverage=1.0,
+                num_nearest_neighbors=shells, type_of_sites=["hollow"])
+            h = GenericLatticeHamiltonian(T(onsite) * u"eV", fill(T(pair) * u"eV", shells))
+            before = interacting_energy(lattice, h)
+            @test before ≈ total * u"eV" atol=1e-7u"eV"
+            @test site_flip_delta(lattice, h, 1) ≈ delta * u"eV" atol=1e-7u"eV"
+            if T === UInt
+                q = one(T) * u"eV"
+                cluster = ClusterLatticeHamiltonian(h, [ClusterInteraction(q, [(1, 2, 3)])])
+                field = SiteFieldLatticeHamiltonian(cluster, fill(q, n^2))
+                @test interacting_energy(lattice, field) == 28u"eV"
+                @test site_flip_delta(lattice, field, 1) == -6u"eV"
+            end
+            set_occupied!(lattice, 1, false)
+            @test interacting_energy(lattice, h) - before ≈ delta * u"eV" atol=1e-7u"eV"
+        end
+    end
+
+    @testset "AtomicLattice species and coordinates at the calculator" begin
+        lattice = AtomicLattice{2,SquareLattice}(
+            lattice_atom="Pd", surface=:fcc100,
+            supercell_dimensions=(2, 2, 2), lattice_constant=3.947,
+            periodicity=(true, true, false), adsorbate_atoms=["H", "O"],
+            components=[1, 1], num_nearest_neighbors=0,
+            type_of_sites=["ontop"], adsorbate_height=1.25)
+
+        namespace = FreeBird.EnergyEval.pydict()
+        FreeBird.EnergyEval.pyimport("builtins").exec("""
+class SiteEnergy:
+    def get_potential_energy(self, atoms):
+        substrate = [a for a in atoms if a.tag != 0]
+        assert [a.symbol for a in substrate] == ["Pd"] * 8
+        top = max(a.z for a in substrate)
+        spacing = 3.947 / 2**0.5
+        energy = 0.0
+        for atom in atoms:
+            if atom.tag == 0:
+                assert abs(atom.z - top - 1.25) < 1e-10
+                site = 1 + atom.x / spacing + 2 * atom.y / spacing
+                energy += {"H": -1, "O": 5}[atom.symbol] * site
+        return energy
+""", namespace)
+        model = PyMLPotential(FreeBird.AbstractPotentials.ASEcalculator(namespace["SiteEnergy"]()))
+        # Each placement of H and O on distinct sites has a unique energy.
+        states, _ = exact_enumeration(lattice, model)
+        @test length(unique(states.config)) == 12
+        for (energy, (h, o)) in zip(states.energy, states.config)
+            @test energy ≈ (5 * findfirst(o) - findfirst(h)) * u"eV"
+        end
+    end
+
     @testset "AtomicLattice Python calculator metadata isolation" begin
         atomic = AtomicLattice{1,SquareLattice}(
             lattice_atom="Pd", surface=:fcc100,
@@ -956,7 +1041,7 @@ class FreeBirdMetadataSensitiveCalculator:
         self.calls += 1
         self.saw_adsorbate_info.append("adsorbate_info" in atoms.info)
         if self.previous_info is not None:
-            self.previous_info == atoms.info
+            assert self.previous_info == atoms.info
         self.previous_info = copy.deepcopy(atoms.info)
         return float(len(atoms))
 """, namespace)
@@ -1000,264 +1085,6 @@ class FreeBirdFaultCalculator:
             @test FreeBird.EnergyEval.pyconvert(
                 Matrix{Float64}, lattice.ase_lattice.get_positions()) == before
             @test isnothing(FreeBird.AbstractWalkers._validate_atomic_ase_cache(lattice))
-        end
-    end
-
-    @testset "ICETHamiltonian" begin
-        # The mapping helpers are pure Julia; constructing ICETHamiltonian
-        # performs the optional Python import.
-
-        @test ICETHamiltonian <: ClassicalHamiltonian
-        @test fieldnames(ICETHamiltonian) ==
-              (:calculator, :n_sites, :E_clean, :julia_to_icet,
-               :empty_occupation, :occupied_occupation, :energy_scale_to_eV,
-               :adsorbate_atom, :geometry_signature)
-
-        resolve_codes = FreeBird.EnergyEval._resolve_icet_occupation_codes
-        @test resolve_codes([[0, 8], [8, 0]], 8, nothing, nothing) == (0, 8)
-        @test resolve_codes([[0, 1], [1, 0]], 8, nothing, nothing) == (0, 1)
-        @test resolve_codes([[2, 3]], 8, 2, nothing) == (2, 3)
-        @test resolve_codes([[2, 3]], 8, nothing, 3) == (2, 3)
-        @test_throws ArgumentError resolve_codes([[2, 3]], 8, nothing, nothing)
-        @test_throws ArgumentError resolve_codes([[0, 1], [0, 8]], 8,
-                                                  nothing, nothing)
-        @test_throws ArgumentError resolve_codes([[0, 1, 8]], 8,
-                                                  nothing, nothing)
-
-        lat = AtomicLattice{1,SquareLattice}(
-            lattice_atom="Pd",
-            supercell_dimensions=(4, 4, 1),
-            lattice_constant=3.947,
-            periodicity=(true, true, false),
-            adsorbate_atoms=["O"],
-            coverage=0.25,
-            num_nearest_neighbors=2,
-            type_of_sites=["hollow"]
-        )
-
-        # For fcc(100), the nearest-neighbor distance is a/sqrt(2).
-        @test nn_distance(lat) ≈ 3.947 / sqrt(2)
-        @test nn_distance(lat) ≈ 2.791 atol=1e-3
-
-        ase_cell = FreeBird.EnergyEval.pyconvert(
-            Matrix{Float64}, lat.ase_lattice.get_cell())
-        @test isnothing(FreeBird.EnergyEval._validate_icet_model_cell(
-            lat, ase_cell, (true, true, false)))
-        wrong_cell = copy(ase_cell)
-        wrong_cell[1:2, 1:2] .*= 1.05
-        @test_throws ArgumentError FreeBird.EnergyEval._validate_icet_model_cell(
-            lat, wrong_cell, (true, true, false))
-        @test_throws ArgumentError FreeBird.EnergyEval._validate_icet_model_cell(
-            lat, ase_cell, (true, false, false))
-        @test_throws ArgumentError FreeBird.EnergyEval._validate_icet_model_cell(
-            lat, ase_cell, (true, true, true))
-        tilted_cell = copy(ase_cell)
-        tilted_cell[1, 3] += 0.25
-        @test_throws ArgumentError FreeBird.EnergyEval._validate_icet_model_cell(
-            lat, tilted_cell, (true, true, false))
-
-        invalid_cache = deepcopy(lat)
-        invalid_positions = FreeBird.EnergyEval.pyconvert(
-            Matrix{Float64}, invalid_cache.ase_lattice.get_positions())
-        invalid_positions[1, 3] += 0.25
-        invalid_cache.ase_lattice.set_positions(invalid_positions)
-        @test_throws ArgumentError FreeBird.EnergyEval._validate_icet_model_cell(
-            invalid_cache, ase_cell, (true, true, false))
-
-        @testset "build_icet_to_julia_map recovers a permutation" begin
-            # ICET orders its sites its own way and can use a translated
-            # coordinate origin. Synthesise exactly that: take the lattice's own
-            # sites, permute them, shift them, and check the map inverts it.
-            n = length(lat.all_sites)
-            # A fixed permutation rather than a random one: the test should say
-            # the same thing every time it runs, and a cyclic shift is a valid
-            # permutation for any n.
-            perm = circshift(collect(1:n), 3)
-            @test perm != collect(1:n)   # so a map that returns the identity fails
-            off_x, off_y = 0.5, -0.3
-            icet_pos = zeros(n, 2)
-            for (icet_idx, julia_idx) in enumerate(perm)
-                icet_pos[icet_idx, 1] = lat.all_sites[julia_idx][1] - off_x
-                icet_pos[icet_idx, 2] = lat.all_sites[julia_idx][2] - off_y
-            end
-
-            # Equivalent periodic images must map to the same sites. The
-            # fcc(100) in-plane cell length is nx*a/sqrt(2), not nx*a.
-            ase_cell = FreeBird.AbstractWalkers.pyconvert(
-                Matrix{Float64}, lat.ase_lattice.get_cell())
-            cell_x = hypot(ase_cell[1, 1], ase_cell[1, 2])
-            cell_y = hypot(ase_cell[2, 1], ase_cell[2, 2])
-            icet_pos[2:2:end, 1] .+= cell_x
-            icet_pos[3:3:end, 2] .-= cell_y
-
-            m = FreeBird.EnergyEval.build_icet_to_julia_map(lat, icet_pos)
-            @test m == perm
-            @test length(unique(m)) == n        # bijective, as asserted internally
-            @test sort(m) == collect(1:n)
-
-            # A site with no partner is an error rather than a silent zero.
-            bad = copy(icet_pos)
-            bad[1, 1] += 1000.0
-            bad[1, 2] += 1000.0
-            @test_throws ErrorException FreeBird.EnergyEval.build_icet_to_julia_map(
-                lat, bad)
-        end
-
-        @testset "occupation codes and energy scaling" begin
-            calculator_type = FreeBird.EnergyEval.pyimport("builtins").eval(
-                "type('FreeBirdMockICET', (), {'calculate_total': " *
-                "lambda self, occupations: float(sum(occupations))})",
-                FreeBird.EnergyEval.pydict())
-            calculator = calculator_type()
-            empty = deepcopy(lat)
-            empty.components[1] .= false
-            one_occupied = deepcopy(empty)
-            one_occupied.components[1][1] = true
-
-            h_eV = ICETHamiltonian(calculator, num_sites(lat), 0.0,
-                collect(1:num_sites(lat)), 0, 8, 1.0, "O",
-                FreeBird.EnergyEval._icet_geometry_signature(lat))
-            @test interacting_energy(empty, h_eV) == 0.0u"eV"
-            @test interacting_energy(one_occupied, h_eV) == 8.0u"eV"
-
-            h_meV = ICETHamiltonian(calculator, num_sites(lat), 0.0,
-                collect(1:num_sites(lat)), 0, 8, 1e-3, "O",
-                FreeBird.EnergyEval._icet_geometry_signature(lat))
-            @test interacting_energy(one_occupied, h_meV) == 0.008u"eV"
-
-            for value in (NaN, Inf, -Inf)
-                invalid_reference = ICETHamiltonian(
-                    calculator, num_sites(lat), value, collect(1:num_sites(lat)),
-                    0, 8, 1.0, "O", FreeBird.EnergyEval._icet_geometry_signature(lat))
-                @test_throws DomainError interacting_energy(empty, invalid_reference)
-            end
-            overflowing_energy = ICETHamiltonian(
-                calculator, num_sites(lat), 0.0, collect(1:num_sites(lat)),
-                0, 8, floatmax(Float64), "O",
-                FreeBird.EnergyEval._icet_geometry_signature(lat))
-            @test_throws DomainError interacting_energy(one_occupied, overflowing_energy)
-
-            invalid_map = collect(1:num_sites(lat))
-            invalid_map[2] = 1
-            h_invalid_map = ICETHamiltonian(
-                calculator, num_sites(lat), 0.0, invalid_map,
-                0, 8, 1.0, "O",
-                FreeBird.EnergyEval._icet_geometry_signature(lat))
-            @test_throws ArgumentError interacting_energy(
-                one_occupied, h_invalid_map)
-
-            smaller = AtomicLattice{1,SquareLattice}(
-                lattice_atom="Pd", surface=:fcc100,
-                supercell_dimensions=(2, 2, 1), lattice_constant=3.947,
-                periodicity=(true, true, false), adsorbate_atoms=["O"],
-                coverage=0.0, num_nearest_neighbors=1,
-                type_of_sites=["hollow"])
-            @test_throws DimensionMismatch interacting_energy(smaller, h_eV)
-
-            same_size_different_geometry = AtomicLattice{1,SquareLattice}(
-                lattice_atom="Pd", surface=:fcc100,
-                supercell_dimensions=(2, 8, 1), lattice_constant=3.947,
-                periodicity=(true, true, false), adsorbate_atoms=["O"],
-                coverage=0.0, num_nearest_neighbors=1,
-                type_of_sites=["hollow"])
-            @test num_sites(same_size_different_geometry) == num_sites(lat)
-            @test_throws ArgumentError interacting_energy(
-                same_size_different_geometry, h_eV)
-
-            different_substrate = AtomicLattice{1,SquareLattice}(
-                lattice_atom="Pt", surface=:fcc100,
-                supercell_dimensions=(4, 4, 1), lattice_constant=3.947,
-                periodicity=(true, true, false), adsorbate_atoms=["O"],
-                coverage=0.0, num_nearest_neighbors=2,
-                type_of_sites=["hollow"])
-            @test_throws ArgumentError interacting_energy(different_substrate, h_eV)
-        end
-
-        @test_throws ArgumentError ICETHamiltonian(
-            "no_such_cluster_expansion.ce", lat)
-        @test_throws ArgumentError ICETHamiltonian(
-            "no_such_cluster_expansion.ce", lat;
-            energy_scale_to_eV=big"1e10000")
-        @test_throws ArgumentError ICETHamiltonian(
-            "no_such_cluster_expansion.ce", lat;
-            energy_scale_to_eV=big"1e-10000")
-
-        namespace = FreeBird.EnergyEval.pydict()
-        FreeBird.EnergyEval.pyimport("builtins").exec("""
-import importlib.util
-icet_available = (importlib.util.find_spec("icet") is not None and
-                  importlib.util.find_spec("mchammer") is not None)
-""", namespace)
-        if FreeBird.EnergyEval.pyconvert(Bool, namespace["icet_available"])
-            @testset "ICET binary-model file constructor" begin
-                mktempdir() do directory
-                    namespace["model_path"] = joinpath(directory, "binary.ce")
-                    FreeBird.EnergyEval.pyimport("builtins").exec("""
-import numpy as np
-from ase import Atoms
-from icet import ClusterSpace, ClusterExpansion
-spacing = 3.947 / np.sqrt(2)
-primitive = Atoms("X", positions=[[spacing / 2, spacing / 2, 0]],
-                  cell=[spacing, spacing, 20.0], pbc=True)
-cluster_space = ClusterSpace(primitive, cutoffs=[1.01 * spacing],
-                             chemical_symbols=["X", "O"])
-expansion = ClusterExpansion(cluster_space,
-                            0.13 + 0.2 * np.arange(len(cluster_space)))
-expansion.write(model_path)
-reference = expansion.get_cluster_space_copy().primitive_structure.repeat((4, 4, 1))
-reference.set_atomic_numbers([0] * len(reference))
-empty_energy = expansion.predict(reference) * len(reference)
-""", namespace)
-                    model_path = FreeBird.EnergyEval.pyconvert(
-                        String, namespace["model_path"])
-                    h = ICETHamiltonian(model_path, lat; energy_scale_to_eV=1.0)
-                    @test h.n_sites == num_sites(lat)
-                    @test (h.empty_occupation, h.occupied_occupation) == (0, 8)
-                    @test_throws FreeBird.EnergyEval.PyException ICETHamiltonian(
-                        joinpath(directory, "missing.ce"), lat;
-                        energy_scale_to_eV=1.0)
-                    reference = namespace["reference"]
-                    empty_energy = FreeBird.EnergyEval.pyconvert(
-                        Float64, namespace["empty_energy"])
-                    for occupied in (Int[], [1], [1, 3, 4, 6], collect(1:num_sites(lat)))
-                        config = deepcopy(lat)
-                        fill!(config.components[1], false)
-                        config.components[1][occupied] .= true
-                        numbers = zeros(Int, num_sites(lat))
-                        numbers[h.julia_to_icet[occupied]] .= 8
-                        reference.set_atomic_numbers(numbers)
-                        expected = FreeBird.EnergyEval.pyconvert(
-                            Float64, namespace["expansion"].predict(reference)) *
-                            num_sites(lat) - empty_energy
-                        @test ustrip(u"eV", interacting_energy(config, h)) ≈
-                              expected atol=1e-11
-                    end
-                end
-            end
-        else
-            exception = try
-                ICETHamiltonian("no_such_cluster_expansion.ce", lat;
-                                 energy_scale_to_eV=1.0)
-                nothing
-            catch error
-                error
-            end
-            @test exception isa FreeBird.EnergyEval.PyException
-            @test occursin("ModuleNotFoundError", sprint(showerror, exception))
-        end
-
-        # Optional integration gate for installations that provide ICET and a
-        # compatible 4×4 Pd(100) binary cluster expansion.
-        model_path = get(ENV, "FREEBIRD_ICET_TEST_MODEL", "")
-        if !isempty(model_path)
-            @test isfile(model_path)
-            h = ICETHamiltonian(model_path, lat; energy_scale_to_eV=1e-3)
-            empty = deepcopy(lat)
-            fill!(empty.components[1], false)
-            one_occupied = deepcopy(empty)
-            one_occupied.components[1][1] = true
-            @test interacting_energy(empty, h) ≈ 0.0u"eV" atol=1e-12u"eV"
-            @test isfinite(ustrip(u"eV", interacting_energy(one_occupied, h)))
         end
     end
 end

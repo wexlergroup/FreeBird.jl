@@ -1,7 +1,7 @@
 """
-    geometric_cluster_swap!(lattice, p::Float64)
+    geometric_cluster_swap!(lattice::MLattice{C,SquareLattice}, p::Float64) where C
 
-Perform a geometric cluster move by point inversion through a random pivot.
+Perform a geometric cluster move on a square lattice by point inversion through a random pivot.
 
 A random pivot site and seed site are chosen on the periodic lattice. A cluster of sites is
 grown from the seed via BFS, adding first-shell neighbors with fixed probability `p`
@@ -12,13 +12,12 @@ Because cluster growth does not depend on the occupancy field, the proposal is s
 P(cluster | config_A) = P(cluster | config_B). This means no Metropolis correction is needed;
 in nested sampling, one simply checks E_proposed < E_max.
 
-The parameter `p` controls the average cluster size: `p = 0` gives a seed-only
-cluster, while `p = 1` grows through every connected first-shell neighbor.
+The parameter `p` controls the average cluster size: `p ≈ 0` gives single-site moves,
+`p → 1` gives lattice-spanning clusters.
 
 # Arguments
-- `lattice`: A supported periodic `MLattice`, or an `AtomicLattice` whose
-  adsorption-site set has a validated point-inversion map.
-- `p::Float64`: Growth probability for BFS cluster construction (`0 ≤ p ≤ 1`).
+- `lattice::MLattice{C,SquareLattice}`: The lattice to perform the cluster move on.
+- `p::Float64`: Growth probability for BFS cluster construction (0 < p < 1).
 - `record::Union{Nothing,Vector{Tuple{Int,Int}}}=nothing`: When a vector is
   supplied, every applied (site, reflected_site) pair is appended to it;
   re-applying the recorded pairs (each pair swap is an involution) reverts
@@ -26,7 +25,7 @@ cluster, while `p = 1` grows through every connected first-shell neighbor.
   random-number draw.
 
 # Returns
-- `lattice`: The mutated lattice after the cluster swap.
+- `lattice::MLattice{C,SquareLattice}`: The mutated lattice after the cluster swap.
 
 # Notes
 - Preserves per-component particle counts exactly.
@@ -77,12 +76,6 @@ function geometric_cluster_swap!(lattice::MLattice{C,SquareLattice}, p::Float64;
 end
 
 # --- Internal helpers (not exported) ---
-
-@inline function _validate_atomic_cluster_probability(p::Float64)
-    isfinite(p) && 0.0 <= p <= 1.0 || throw(ArgumentError(
-        "cluster growth probability p must be finite and satisfy 0 ≤ p ≤ 1; got $p"))
-    return nothing
-end
 
 """
     _apply_cluster_pairs!(lattice::MLattice{C,G}, pairs::Vector{Tuple{Int,Int}}) where {C,G}
@@ -428,25 +421,30 @@ end
     geometric_cluster_swap!(lattice::AtomicLattice, p::Float64)
 
 Perform a periodic point-inversion cluster move using a validated reflection
-map over `all_sites`. Every component mask is exchanged, so the
-move preserves each species count exactly. The selected adsorption-site set
-must be closed under inversion about at least one of its own sites; otherwise
-the function throws an `ArgumentError`.
+map over `all_sites`. The growth probability `p` must lie in [0, 1]. Swapping
+all components preserves each species count. The selected adsorption-site set
+must be closed under inversion about at least one of its own sites.
+Otherwise the function throws an `ArgumentError`.
+
+On a periodic grid with one site per cell, inversion about a site preserves
+index parity along each even-length direction. On a 2×2 grid every site maps
+to itself. Include local swaps to mix those sectors, even when cluster
+acceptance is high.
 """
 function geometric_cluster_swap!(lattice::AtomicLattice, p::Float64;
                                  record::Union{Nothing,Vector{Tuple{Int,Int}}}=nothing)
-    _validate_atomic_cluster_probability(p)
+    isfinite(p) && 0.0 <= p <= 1.0 || throw(ArgumentError(
+        "cluster growth probability p must be finite and satisfy 0 ≤ p ≤ 1, got $p"))
     n_sites = num_sites(lattice)
     pivot = rand(1:n_sites)
     reflection_row = AbstractWalkers._ensure_atomic_reflection_row!(lattice, pivot)
     if isempty(reflection_row)
-        # Conditional on a valid symmetry center, every valid pivot remains
-        # equally likely while only one O(M) mapping is stored.
+        # Try sites in random order so each valid pivot is equally likely.
+        # Keep only the current reflection map.
         for candidate in randperm(n_sites)
             reflection_row = AbstractWalkers._ensure_atomic_reflection_row!(
                 lattice, candidate)
             if !isempty(reflection_row)
-                pivot = candidate
                 break
             end
         end

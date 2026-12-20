@@ -57,18 +57,19 @@ function Base.show(io::IO, lattice::MLattice{C,G}) where {C,G}
 end
 
 function Base.show(io::IO, lattice::AtomicLattice)
+    counts = occupied_site_count(lattice)
     println(io, typeof(lattice))
     println(io, "    lattice atom         : ", lattice.lattice_atom)
     println(io, "    ASE surface          : ", lattice.surface)
-    println(io, "    positions            : ", length(lattice.lattice_positions[:,1]), " grid points")
+    println(io, "    positions            : ", num_sites(lattice), " grid points")
     println(io, "    supercell_dimensions : ", lattice.supercell_dimensions)
     lattice.lattice_constant_c === nothing ||
         println(io, "    hcp c lattice const. : ", lattice.lattice_constant_c)
     println(io, "    periodicity          : ", lattice.periodicity)
     println(io, "    adsorbate_atoms      : ", lattice.adsorbate_atoms)
     println(io, "    coverage             : ", coverage(lattice))
-    println(io, "    occupied sites       : ", sum(sum, lattice.components), " / ", num_sites(lattice))
-    println(io, "    component counts     : ", sum.(lattice.components))
+    println(io, "    occupied sites       : ", sum(counts), " / ", num_sites(lattice))
+    println(io, "    component counts     : ", counts)
     println(io, "    # nn                 : ", lattice.num_nearest_neighbors)
     println(io, "    image multiplicity   : ", lattice.image_multiplicity)
     println(io)
@@ -179,13 +180,6 @@ function print_layer_single_comp(io::IO, lattice::MLattice{C,G}, boolvec::Vector
 end
 
 
-"""
-    print_lattice_header(io::IO, lattice::AbstractLattice)
-
-Print the geometry summary a live set shows above its walkers.
-
-Dispatch selects the fields appropriate to each lattice representation.
-"""
 function print_lattice_header(io::IO, lattice::AbstractLattice)
     println(io, "    lattice_vectors:      ", lattice.lattice_vectors)
     println(io, "    supercell_dimensions: ", lattice.supercell_dimensions)
@@ -209,11 +203,7 @@ Print an `AtomicLattice`'s occupancy over `all_sites`, using `0` for an empty
 site and the component index `1:C` for an occupied site.
 """
 function print_occupation(io::IO, lattice::AtomicLattice)
-    merged = zeros(Int, num_sites(lattice))
-    for (c, component) in enumerate(lattice.components)
-        merged[component] .= c
-    end
-    print(io, merged)
+    print(io, merge_components(lattice))
 end
 
 function print_occupation(io::IO, lattice::MLattice{C,G}) where {C,G}

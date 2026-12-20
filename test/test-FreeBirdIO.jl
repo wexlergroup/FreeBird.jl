@@ -220,6 +220,97 @@ end
         @test _test_min_dist(sysj1) >= 12.5 / 5 - 2 * sqrt(3) * 0.2 - 1e-9
         @test_throws ArgumentError FreeBirdIO.generate_lattice_starting_config(12.5, 0)
     end
+end
+
+@testset "AtomicLattice checkpoints" begin
+    @testset "Long occupation masks and finite energies" begin
+        mktempdir() do directory
+            path = joinpath(directory, "large.extxyz")
+            for (n, species) in ((100, ["O"]), (72, ["O", "H"]))
+                lattice = AtomicLattice{length(species),SquareLattice}(
+                    lattice_atom="Pd", supercell_dimensions=(n, n, 1),
+                    lattice_constant=3.947, periodicity=(true, true, false),
+                    adsorbate_atoms=species, components=ones(Int, length(species)),
+                    num_nearest_neighbors=0, type_of_sites=["hollow"])
+                walker = LatticeWalker(lattice; energy=floatmax(Float64) * u"eV")
+                write_single_walker(path, walker, false)
+                write_single_walker(path, walker, true)
+                restored = read_walkers(path)
+                @test length(restored) == 2
+                @test all(w -> w.energy == walker.energy, restored)
+                @test all(w -> w.configuration.components == lattice.components, restored)
+            end
+        end
+    end
+
+    @testset "AtomicLattice resume preserves energy ordering" begin
+        lattice = AtomicLattice{1,SquareLattice}(
+            lattice_atom="Pd", supercell_dimensions=(2, 2, 1),
+            lattice_constant=3.947, periodicity=(true, true, false),
+            adsorbate_atoms=["O"], components=[[true, false, false, false]],
+            num_nearest_neighbors=0, type_of_sites=["hollow"])
+        low = LatticeWalker(lattice; energy=(-0.125 - 1e-12) * u"eV")
+        high = LatticeWalker(deepcopy(lattice); energy=(-0.125 + 1e-12) * u"eV")
+        swap_sites!(high.configuration, 1, 2)
+        mktempdir() do directory
+            path = joinpath(directory, "rank.extxyz")
+            write_walkers(path, [low])
+            write_single_walker(path, high, true)
+            restored = read_walkers(path)
+            @test getfield.(restored, :energy) == [low.energy, high.energy]
+            @test restored[1].energy < restored[2].energy
+            h = GenericLatticeHamiltonian(-0.125, Float64[], u"eV")
+            liveset = LatticeGasWalkers(restored, h; assign_energy=false)
+            sort_by_energy!(liveset)
+            @test is_occupied(first(liveset.walkers).configuration, 2)
+
+            raw = read(path, String)
+            for damaged in (replace(raw, "atomic_lattice_schema=2" => "atomic_lattice_schema=1"),
+                            replace(raw, "energy_f64=" => "energy_f64=\"f64=-0.125\" energy_f64="))
+                write(path, damaged)
+                @test_throws ArgumentError read_walkers(path)
+                @test_throws ArgumentError write_single_walker(path, low, true)
+                @test read(path, String) == damaged
+            end
+            write(path, raw)
+            frame = read_single_config(path)
+            @test frame.data[:energy] isa Real
+            for (key, value) in ((:energy, NaN), (:energy, 1.0),
+                                 (:energy_f64, "f64=Inf"), (:energy_f64, "invalid"))
+                damaged = deepcopy(frame)
+                damaged.data[key] = value
+                @test_throws ArgumentError convert_system_to_walker(damaged, true)
+            end
+            delete!(frame.data, :energy_f64)
+            @test_throws ArgumentError convert_system_to_walker(frame, true)
+            frame.data[:atomic_lattice_schema] = 1
+            @test convert_system_to_walker(frame, true).energy == frame.data[:energy] * u"eV"
+        end
+    end
+
+    @testset "Ordinary extXYZ with a third-party schema key" begin
+        mktempdir() do directory
+            path = joinpath(directory, "ordinary.extxyz")
+            write(path, "1\nLattice=\"4 0 0 0 4 0 0 0 4\" Properties=species:S:1:pos:R:3 " *
+                        "pbc=\"F F F\" atomic_lattice_schema=42\nPd 0 0 0\n")
+            @test periodicity(read_single_config(path; pbc="TTT")) == (true, true, true)
+            @test periodicity(only(read_configs(path; pbc="TTT"))) == (true, true, true)
+            @test read_single_walker(path) isa AtomWalker
+            atom = AtomWalker(FreeBirdIO.generate_random_starting_config(10.0, 1))
+            write_single_walker(path, atom, true)
+            @test length(read_walkers(path)) == 2
+
+            for marker in ("", "freebird_walker=AtomWalker",
+                           "freebird_walker=AtomWalker site_geometry_fingerprint=xyz")
+                write(path, "1\natomic_lattice_schema=42 component_occupations=2 $marker\nPd 0 0 0\n")
+                @test read_single_walker(path) isa AtomWalker
+                write_single_walker(path, atom, true)
+                @test length(read_walkers(path)) == 2
+            end
+            missing_marker = FlexibleSystem(atom.configuration; freebird_walker=missing)
+            @test convert_system_to_walker(missing_marker, true) isa AtomWalker
+        end
+    end
 
     @testset "AtomicLattice extXYZ round trip" begin
         lattice = AtomicLattice{1,SquareLattice}(
@@ -233,19 +324,18 @@ end
             type_of_sites=["hollow"])
         lattice.components[1] .= false
         lattice.components[1][[1, 6, 11]] .= true
-        lattice.ase_dirty = true
         walker = LatticeWalker(lattice; energy=-1.25u"eV", iter=7)
 
         filename = "atomic_lattice.traj.extxyz"
         write_walkers(filename, [walker])
         @test isfile(filename)
-        @test lattice.ase_dirty == false
+        @test length(lattice.ase_lattice) == 19
 
         frames = read_configs(filename)
         @test length(frames) == 1
         @test frames[1].data[:freebird_walker] == "AtomicLattice"
         @test frames[1].data[:energy_convention] == "bare_E_v1"
-        @test frames[1].data[:atomic_lattice_schema] == 1
+        @test frames[1].data[:atomic_lattice_schema] == 2
         @test frames[1].data[:ase_surface] == "fcc100"
         @test startswith(frames[1].data[:site_geometry_fingerprint], "fnv64=")
         @test frames[1].data[:component_occupations] == "bits=1000010000100000"
@@ -257,7 +347,7 @@ end
         @test restored.configuration isa AtomicLattice{1,SquareLattice}
         @test restored.configuration.components == lattice.components
         @test restored.configuration.periodicity == lattice.periodicity
-        @test restored.configuration.ase_dirty == false
+        @test length(restored.configuration.ase_lattice) == 19
         fresh = read_single_walker(filename; resume=false)
         @test fresh.energy == 0.0u"eV"
         @test fresh.iter == 0
@@ -298,8 +388,7 @@ build.fcc100 = guarded_builder
 
         @testset "chemical symbols retain their text identity" begin
             for (substrate, species) in (("Pd", ["F"]), ("F", ["H"]),
-                                         ("F", ["F"]), ("Pd", ["F", "H"]),
-                                         ("Pd", ["H", "F"]))
+                                         ("Pd", ["F", "H"]), ("Pd", ["H", "F"]))
                 configuration = AtomicLattice{length(species),SquareLattice}(
                     lattice_atom=substrate, supercell_dimensions=(2, 2, 1),
                     lattice_constant=3.947, periodicity=(true, true, false),
@@ -308,7 +397,7 @@ build.fcc100 = guarded_builder
                 mktempdir() do directory
                     path = joinpath(directory, "symbols.extxyz")
                     original = LatticeWalker(configuration)
-                    write_single_walker(path, original)
+                    write_single_walker(path, original, false)
                     write_single_walker(path, original, true)
                     for restored in read_walkers(path)
                         @test restored.configuration.lattice_atom == substrate
@@ -318,8 +407,7 @@ build.fcc100 = guarded_builder
                     frame = first(read_configs(path))
                     @test startswith(frame.data[:lattice_atom], "symbols=")
                     @test startswith(frame.data[:adsorbate_atoms], "symbols=")
-                    # Numeric/Boolean inference in unprefixed chemical fields
-                    # must not lose fluorine's chemical identity.
+                    # ExtXYZ can read an unprefixed fluorine symbol (F) as false.
                     frame.data[:lattice_atom] = substrate == "F" ? false : substrate
                     frame.data[:adsorbate_atoms] = species == ["F"] ?
                         false : join(species, ',')
@@ -332,9 +420,170 @@ build.fcc100 = guarded_builder
         end
 
         raw_frame = read(filename, String)
+        @testset "AtomicLattice checkpoint integrity" begin
+            mktempdir() do dir
+                path = joinpath(dir, "checkpoint.extxyz")
+                batch = [LatticeWalker(lattice; iter=i) for i in (8, 9)]
+                invalid = LatticeWalker(lattice; energy=Inf * u"eV")
+                for extension in ("XYZ", "EXTXYZ")
+                    output = joinpath(dir, "checkpoint.$extension")
+                    write_walkers(output, batch)
+                    @test getfield.(read_walkers(output), :iter) == [8, 9]
+                    original = read(output)
+                    for append in (true, false)
+                        @test_throws ArgumentError write_walkers(
+                            output, [walker, invalid]; append=append)
+                        @test read(output) == original
+                    end
+                end
+
+                if Sys.isunix()
+                    @testset "Checkpoint permissions and symbolic links" begin
+                        write_walkers(path, [walker])
+                        chmod(path, 0o600)
+                        write_walkers(path, batch)
+                        @test filemode(path) & 0o777 == 0o600
+
+                        link = joinpath(dir, "latest.extxyz")
+                        symlink(basename(path), link)
+                        original = read(path)
+                        @test_throws ArgumentError write_walkers(link, [walker, invalid])
+                        @test read(path) == original
+                        write_walkers(link, [walker])
+                        @test islink(link)
+                        @test read(path, String) == raw_frame
+                        @test filemode(path) & 0o777 == 0o600
+
+                        dangling = joinpath(dir, "missing.extxyz")
+                        symlink("absent.extxyz", dangling)
+                        @test_throws ArgumentError write_walkers(dangling, batch)
+                        @test islink(dangling)
+
+                        chmod(path, 0o400)
+                        try
+                            if applicable(iswritable, path) && !iswritable(path)
+                                @test_throws SystemError write_walkers(path, batch)
+                                @test read(path, String) == raw_frame
+                            end
+                        finally
+                            chmod(path, 0o600)
+                        end
+                    end
+                end
+
+                @testset "Incomplete checkpoint append" begin
+                    write(path, raw_frame)
+                    io = IOBuffer(maxsize=sizeof(raw_frame) + 1)
+                    write(io, raw_frame)
+                    @test_throws ErrorException FreeBirdIO._append_atomic_frames(io, path, "")
+                    write(path, take!(io))
+                    @test read(path, String) == raw_frame
+                    @test read_single_walker(path).iter == walker.iter
+                end
+
+                for ending in ("", "\n")
+                    write(path, rstrip(raw_frame) * ending)
+                    write_walkers(path, batch; append=true)
+                    @test getfield.(read_walkers(path), :iter) == [7, 8, 9]
+                end
+
+                partial = join(split(raw_frame, '\n')[1:4], '\n') * "\n"
+                no_count = split(raw_frame, '\n'; limit=2)[2]
+                for broken in (partial, raw_frame * "\n", raw_frame * partial,
+                               no_count, "?\n" * no_count, "\n" * raw_frame)
+                    write(path, broken)
+                    @test_throws ArgumentError write_walkers(path, batch; append=true)
+                    @test read(path, String) == broken
+                    @test_throws ArgumentError read_walkers(path)
+                    write_walkers(path, LatticeWalker{1}[])
+                    @test read(path, String) == broken
+                end
+
+                legacy = replace(raw_frame, "atomic_lattice_schema=2" => "atomic_lattice_schema=1",
+                                 " energy_f64=\"f64=-1.25\"" => "")
+                write(path, legacy)
+                @test read_single_walker(path).energy == walker.energy
+
+                with_z = replace(raw_frame, "species:S:1" => "species:S:1:Z:I:1",
+                                 "\nPd " => "\nPd 46 ", "\nO " => "\nO 8 ")
+                write(path, with_z)
+                @test read_single_walker(path).configuration.components == lattice.components
+
+                for damaged in (replace(raw_frame, r"^19" => "19x"),
+                                replace(raw_frame, r"^19" => "19.1"),
+                                replace(raw_frame, r"^19" => string(2^32 + 19)),
+                                replace(with_z, "Pd 46 " => "Pd $(2^32 + 46) "; count=1),
+                                replace(legacy, "energy=-1.25" => "energy=3000000000"),
+                                replace(raw_frame, "energy=-1.25" => "energy=4294967296",
+                                        "f64=-1.25" => "f64=0.0"),
+                                replace(raw_frame, "4,4,1" => "4294967300 4 1"),
+                                replace(raw_frame, "num_nearest_neighbors=2" => "num_nearest_neighbors=99"),
+                                replace(raw_frame, "iter=7" => ""),
+                                replace(raw_frame, "energy_f64=" => "other="),
+                                replace(raw_frame, "pbc=\"T T F\"" =>
+                                    "pbc=\"F F F\" periodicity=[T, T, F]"),
+                                replace(raw_frame, "image_multiplicity=0" => "image_multiplicity=$(2^32 + 1)"),
+                                replace(raw_frame, "num_nearest_neighbors=2" => "num_nearest_neighbors=$(2^32 + 1)"),
+                                replace(raw_frame, "atomic_lattice_schema=2" => "atomic_lattice_schema=$(2^32 + 2)"),
+                                replace(raw_frame, "num_nearest_neighbors=2" =>
+                                        "num_nearest_neighbors=2 num_nearest_neighbors=1"),
+                                replace(raw_frame, "iter=7" => "year='24 iter=7 author=O'Connor iter=8"),
+                                replace(raw_frame, "\nPd " => "\nPt "; count=1))
+                    write(path, raw_frame * damaged)
+                    @test_throws ArgumentError read_walkers(path)
+                    @test_throws ArgumentError write_walkers(path, batch; append=true)
+                    @test read(path, String) == raw_frame * damaged
+                end
+
+                # Only checkpoint fields must be unique and fit ExtXYZ's integer range.
+                changed = deepcopy(walker)
+                set_occupied!(changed.configuration, 2, true)
+                for extra in ("note=first note=second", "run_id=4294967303")
+                    write(path, replace(raw_frame, "iter=7" => "iter=7 $extra"))
+                    write_single_walker(path, changed, true)
+                    original, appended = read_walkers(path)
+                    @test original.configuration.components == lattice.components
+                    @test appended.configuration.components == changed.configuration.components
+                    @test changed.configuration.components[1][2]
+                end
+
+                @testset "Checkpoint header with $header" for header in (
+                    "note=\"trial iter=3 failed\" iter=7", "iter=7 note={trial iter=3 failed}",
+                    "iter=7 note=[\"trial [2] energy=3 failed\"]", "year='24 iter=7 author=O'Connor")
+                    write(path, replace(raw_frame, "iter=7" => header))
+                    @test read_single_walker(path).iter == 7
+                    write_walkers(path, batch; append=true)
+                    @test getfield.(read_walkers(path), :iter) == [7, 8, 9]
+                end
+
+                for extension in (".pdb", ".gro")
+                    @test_throws ArgumentError write_walkers(path * extension, batch)
+                    @test !isfile(path * extension)
+                end
+
+                write_walkers(path, batch)
+                original = read(path)
+                too_large = LatticeWalker(lattice; iter=2^31)
+                for append in (false, true)
+                    @test_throws ArgumentError write_walkers(path, [walker, too_large]; append)
+                    @test read(path) == original
+                end
+                write(path, replace(raw_frame, "iter=7" => "\"iter\" = 7"))
+                @test read_single_walker(path).iter == 7
+                for invalid in (replace(raw_frame, "iter=7" => "iter=4294967303"),
+                                replace(raw_frame, "iter=7" => "iter=7 iter=8"),
+                                replace(raw_frame, "iter=7" => "iter=7 {iter}=8"),
+                                replace(raw_frame, "\nPd " => "\nPt "; count=1))
+                    write(path, invalid)
+                    @test_throws ArgumentError read_single_walker(path)
+                    @test_throws ArgumentError read_walkers(path)
+                end
+            end
+        end
+
         bad_schema = "atomic_lattice_bad_schema.extxyz"
         write(bad_schema, replace(raw_frame,
-            "atomic_lattice_schema=1" => "atomic_lattice_schema=2"))
+            "atomic_lattice_schema=2" => "atomic_lattice_schema=3"))
         @test_throws ArgumentError read_single_walker(bad_schema)
         rm(bad_schema, force=true)
 
@@ -386,7 +635,7 @@ build.fcc100 = guarded_builder
         write_single_walker(quoted_filename, mlattice_walker, true)
         @test length(FreeBird.FreeBirdIO.CSV.File(quoted_filename)) == 2
         quoted_contents = read(quoted_filename, String)
-        write_walkers(quoted_filename, LatticeWalker{1}[]; append=true)
+        @test write_walkers(quoted_filename, LatticeWalker{1}[]; append=true) == quoted_filename
         @test read(quoted_filename, String) == quoted_contents
         rm(quoted_filename, force=true)
 
@@ -401,6 +650,7 @@ build.fcc100 = guarded_builder
         write_walkers(mixed_filename, [walker])
         atomic_contents = read(mixed_filename, String)
         write_walkers(mixed_filename, LatticeWalker{1}[]; append=true)
+        write_walkers(mixed_filename, LatticeWalker{1}[])
         @test read(mixed_filename, String) == atomic_contents
         @test_throws ArgumentError write_single_walker(
             mixed_filename, mlattice_walker, true)
@@ -414,16 +664,15 @@ build.fcc100 = guarded_builder
         @testset "AtomicLattice detection leaves ordinary appends unchanged" begin
             mktempdir() do directory
                 comments = ("This is an ordinary XYZ comment",
-                            "A plain XYZ comment: a=b=c",
-                            "A plain XYZ comment: a=\"unfinished",
-                            "note=\"text atomic_lattice_schema=1\"",
+                            "A note about freebird_walker=AtomicLattice metadata",
+                            "note={text freebird_walker=AtomicLattice here}",
+                            "{run label=abc}=\"prior atomic_lattice_schema=1 component_occupations=1 " *
+                            "site_geometry_fingerprint=2 energy_convention=3\"",
                             "freebird_walker=AtomWalker")
                 for comment in comments, ordinary in (atom_walker, mlattice_walker)
                     path = joinpath(directory, "ordinary.xyz")
                     contents = "1\n$comment\nH 0 0 0\n"
                     write(path, contents)
-                    @test FreeBird.FreeBirdIO._trajectory_storage_kind(path) !==
-                          :atomic_lattice_extxyz
                     write_single_walker(path, ordinary, true)
                     appended = read(path, String)
                     @test startswith(appended, contents)
@@ -432,17 +681,53 @@ build.fcc100 = guarded_builder
             end
         end
 
-        for marker in ("atomic_lattice_schema = 1",
-                       "atomic_lattice_schema =1")
-            spaced_contents = replace(atomic_contents,
-                "atomic_lattice_schema=1" => marker)
-            write(mixed_filename, spaced_contents)
+        if Sys.isunix() && applicable(isreadable, "")
+            @testset "Write-only trajectories" begin
+                mktempdir() do directory
+                    for (name, item) in (("atoms.extxyz", atom_walker),
+                                         ("lattice.csv", mlattice_walker),
+                                         ("lattice.xyz", mlattice_walker),
+                                         ("atomic.extxyz", walker))
+                        path = joinpath(directory, name)
+                        write_walkers(path, [item])
+                        original = read(path)
+                        check_empty = item isa LatticeWalker && endswith(name, "xyz")
+                        chmod(path, 0o200)
+                        try
+                            isreadable(path) && continue  # privileged test process
+                            if check_empty
+                                @test_throws ArgumentError write_walkers(path, LatticeWalker{1}[])
+                                @test write_walkers(path, LatticeWalker{1}[]; append=true) == path
+                                if item === walker
+                                    @test_throws ArgumentError write_single_walker(path, item, true)
+                                end
+                            else
+                                write_single_walker(path, item, true)
+                                @test filesize(path) > length(original)
+                            end
+                        finally
+                            chmod(path, 0o600)
+                        end
+                        check_empty && @test read(path) == original
+                    end
+                end
+            end
+        end
+
+        for contents in (
+            replace(atomic_contents, "Lattice=" => "{run label}=trial Lattice="),
+            replace(atomic_contents, "atomic_lattice_schema=2" => "atomic_lattice_schema = 2"),
+            replace(atomic_contents, "freebird_walker=" => "[freebird_walker]=",
+                    "energy_convention=" => "[energy_convention]="))
+            write(mixed_filename, contents)
             @test read_single_walker(mixed_filename) isa LatticeWalker{1}
+            write_walkers(mixed_filename, LatticeWalker{1}[])
+            @test read(mixed_filename, String) == contents
             @test_throws ArgumentError write_single_walker(
                 mixed_filename, atom_walker, true)
             @test_throws ArgumentError write_single_walker(
                 mixed_filename, mlattice_walker, true)
-            @test read(mixed_filename, String) == spaced_contents
+            @test read(mixed_filename, String) == contents
             write_single_walker(mixed_filename, walker, true)
             @test length(read_walkers(mixed_filename)) == 2
             @test all(w -> w isa LatticeWalker{1}, read_walkers(mixed_filename))
@@ -467,10 +752,13 @@ build.fcc100 = guarded_builder
             type_of_sites=["hollow"])
         multi.components[1][[1, 6]] .= true
         multi.components[2][[3, 12, 16]] .= true
-        multi.ase_dirty = true
         multi_walker = LatticeWalker(multi; energy=-2.0u"eV", iter=9)
+        mismatched = deepcopy(walker)
+        mismatched.configuration = multi
         multi_filename = "atomic_lattice_multispecies.traj.extxyz"
-        write_single_walker(multi_filename, multi_walker)
+        @test_throws ArgumentError write_single_walker(multi_filename, mismatched, false)
+        write_single_walker(multi_filename, multi_walker, false)
+        @test_throws ArgumentError write_single_walker(multi_filename, walker, true)
 
         multi_frames = read_configs(multi_filename)
         @test multi_frames[1].data[:component_occupations] ==
@@ -492,9 +780,8 @@ build.fcc100 = guarded_builder
             image_multiplicity=true,
             type_of_sites=["fcc"])
         triangular.components[1][[1, 5, 9]] .= true
-        triangular.ase_dirty = true
         triangular_filename = "atomic_lattice_fcc111.traj.extxyz"
-        write_single_walker(triangular_filename, LatticeWalker(triangular))
+        write_single_walker(triangular_filename, LatticeWalker(triangular), false)
         triangular_restored = read_single_walker(triangular_filename)
         @test triangular_restored.configuration isa AtomicLattice{1,TriangularLattice}
         @test triangular_restored.configuration.surface == :fcc111
@@ -502,36 +789,23 @@ build.fcc100 = guarded_builder
         @test triangular_restored.configuration.components == triangular.components
         rm(triangular_filename, force=true)
 
-        hcp = AtomicLattice{1,TriangularLattice}(
-            lattice_atom="Ti", surface=:hcp0001,
-            supercell_dimensions=(2, 2, 2), lattice_constant=2.95,
-            lattice_constant_c=4.8,
-            periodicity=(true, true, false), adsorbate_atoms=["H"],
-            coverage=0.0, num_nearest_neighbors=0,
-            type_of_sites=["hcp"])
-        hcp_filename = "atomic_lattice_hcp.extxyz"
-        write_single_walker(hcp_filename, LatticeWalker(hcp))
-        hcp_restored = read_single_walker(hcp_filename)
-        @test hcp_restored.configuration.surface == :hcp0001
-        @test hcp_restored.configuration.lattice_constant_c == 4.8
-        @test isempty(hcp_restored.configuration.cutoff_radii)
-        rm(hcp_filename, force=true)
-
-        hcp_default_c = AtomicLattice{1,TriangularLattice}(
-            lattice_atom="Ti", surface=:hcp0001,
-            supercell_dimensions=(2, 2, 2), lattice_constant=2.95,
-            periodicity=(true, true, false), adsorbate_atoms=["H"],
-            components=[1], num_nearest_neighbors=0,
-            type_of_sites=["hcp"])
-        hcp_default_c_filename = "atomic_lattice_hcp_default_c.extxyz"
-        write_single_walker(
-            hcp_default_c_filename, LatticeWalker(hcp_default_c))
-        hcp_default_c_restored = read_single_walker(hcp_default_c_filename)
-        @test hcp_default_c_restored.configuration.surface == :hcp0001
-        @test hcp_default_c_restored.configuration.lattice_constant_c === nothing
-        @test hcp_default_c_restored.configuration.components ==
-              hcp_default_c.components
-        rm(hcp_default_c_filename, force=true)
+        for (c, count) in ((4.8, 0), (nothing, 1))
+            hcp = AtomicLattice{1,TriangularLattice}(
+                lattice_atom="Ti", surface=:hcp0001,
+                supercell_dimensions=(2, 2, 2), lattice_constant=2.95,
+                lattice_constant_c=c, periodicity=(true, true, false),
+                adsorbate_atoms=["H"], components=[count],
+                num_nearest_neighbors=0, type_of_sites=["hcp"])
+            mktempdir() do directory
+                path = joinpath(directory, "hcp.extxyz")
+                write_single_walker(path, LatticeWalker(hcp), false)
+                restored = read_single_walker(path).configuration
+                @test restored.surface == :hcp0001
+                @test restored.lattice_constant_c === c
+                @test isempty(restored.cutoff_radii)
+                @test restored.components == hcp.components
+            end
+        end
 
         for (surface, geometry, atom, a, c, height) in (
                 (:fcc100, SquareLattice, "Pd", 3.947123456789123,
@@ -550,7 +824,7 @@ build.fcc100 = guarded_builder
             mktempdir() do directory
                 filename = joinpath(directory, "precision.extxyz")
                 walker = LatticeWalker(lattice)
-                write_single_walker(filename, walker)
+                write_single_walker(filename, walker, false)
                 for append in (false, true)
                     append && write_single_walker(filename, walker, true)
                     restored = last(read_walkers(filename)).configuration
@@ -575,7 +849,7 @@ build.fcc100 = guarded_builder
             mktempdir() do directory
                 filename = joinpath(directory, "ontop.extxyz")
                 walker = LatticeWalker(lattice; energy=-0.25u"eV", iter=3)
-                write_single_walker(filename, walker)
+                write_single_walker(filename, walker, false)
                 restored = read_single_walker(filename)
                 @test num_sites(restored.configuration) == expected_sites
                 @test restored.configuration.all_sites == lattice.all_sites
@@ -595,7 +869,7 @@ build.fcc100 = guarded_builder
         large_cell_filename = "atomic_lattice_large_cell.extxyz"
         large_cell_walker = LatticeWalker(
             large_cell; energy=-0.25u"eV", iter=4)
-        write_single_walker(large_cell_filename, large_cell_walker)
+        write_single_walker(large_cell_filename, large_cell_walker, false)
         large_cell_restored = read_single_walker(large_cell_filename)
         @test large_cell_restored.configuration.components == large_cell.components
         @test large_cell_restored.configuration.all_sites == large_cell.all_sites

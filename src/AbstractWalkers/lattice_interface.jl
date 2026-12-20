@@ -20,20 +20,6 @@ Indices of the occupied sites in component `c`.
 occupied_indices(lattice::AtomicLattice, c::Int=1) = findall(lattice.components[c])
 
 """
-    empty_indices(lattice::AtomicLattice, c::Int=1) -> Vector{Int}
-
-Indices of the empty sites in component `c`.
-"""
-empty_indices(lattice::AtomicLattice, c::Int=1) = findall(.!lattice.components[c])
-
-"""
-    neighbor_shell(lattice::AtomicLattice, i::Int, shell::Int=1) -> Vector{Int}
-
-Indices of site `i`'s neighbors in the given shell.
-"""
-neighbor_shell(lattice::AtomicLattice, i::Int, shell::Int=1) = lattice.neighbors[i][shell]
-
-"""
     set_occupied!(lattice::AtomicLattice, i::Int, v::Bool, c::Int=1) -> lattice
 
 Set the occupancy of site `i` in component `c`, returning the lattice.
@@ -49,7 +35,6 @@ function set_occupied!(lattice::AtomicLattice, i::Int, v::Bool, c::Int=1)
         end
     end
     lattice.components[c][i] = v
-    lattice.ase_dirty = true
     return lattice
 end
 
@@ -67,15 +52,5 @@ function swap_sites!(lattice::AtomicLattice, a::Int, b::Int)
     for component in lattice.components
         component[a], component[b] = component[b], component[a]
     end
-    lattice.ase_dirty = true
     return lattice
 end
-
-# Sampling masks use direct writes except when an ASE cache must be invalidated.
-@inline function _set_lattice_occupied!(lattice::AbstractLattice, i::Int, v::Bool, c::Int=1)
-    lattice.components[c][i] = v
-    return lattice
-end
-
-@inline _set_lattice_occupied!(lattice::AtomicLattice, i::Int, v::Bool, c::Int=1) =
-    set_occupied!(lattice, i, v, c)

@@ -7,7 +7,7 @@ using FreeBird
 
 const _LIT_AW = FreeBird.AbstractWalkers
 
-"""Integer primitive-cell coordinates, independent of the site-list order."""
+# Use primitive-cell coordinates so the result is independent of the site order.
 function _lit_grid_indices(lattice::AtomicLattice)
     d1, d2, _ = lattice.supercell_dimensions
     fractions = _LIT_AW._atomic_site_fractions(lattice)
@@ -22,7 +22,6 @@ function _lit_configuration(base::AtomicLattice, predicate)
     lattice = deepcopy(base)
     indices = _lit_grid_indices(lattice)
     lattice.components[1] .= [predicate(i, j) for (i, j) in indices]
-    lattice.ase_dirty = true
     return lattice
 end
 
@@ -48,7 +47,7 @@ function _lit_minimum_occupied_distance(lattice::AtomicLattice)
     return minimum(distances)
 end
 
-"""Zhang et al.'s optimum nine-figure O/Pd(100) lattice-gas expansion."""
+# Zhang et al.'s optimum nine-figure O/Pd(100) lattice-gas expansion.
 function _lit_zhang_atomic_hamiltonian(lattice::AtomicLattice)
     # PRB 75, 235406 (2007), Fig. 1 and Table III.  The paper reports
     # positive binding energies and negative values for repulsion, so every
@@ -100,14 +99,10 @@ end
         @test bragg_amplitude(p2x2, 0, 3) ≈ 1 / 4 atol=1e-12
         @test bragg_amplitude(p2x2, 3, 3) ≈ 1 / 4 atol=1e-12
 
-        # The paper gives 8.37 Angstrom as the shortest O-O separation in the
-        # sparse (3x3)-O structure.  This follows directly from the generated
-        # adsorption lattice, rather than being inserted as a model parameter.
+        # Zhang et al. report a minimum O–O distance of 8.37 Å for (3×3)-O.
         @test _lit_minimum_occupied_distance(one_ninth) ≈ 8.37 atol=0.01
 
-        # One hollow-site orbit per surface Pd atom and four equal nearest
-        # top-layer neighbours verify the lattice and "fourfold hollow" parts
-        # of the experimental model.
+        # There is one hollow site per surface Pd atom, with four equidistant Pd neighbors.
         inplane, reciprocal = _lit_cell_geometry(base)
         area = abs(det(inplane))
         @test num_sites(base) / area * 1e16 ≈ 2 / 3.947^2 * 1e16 rtol=1e-12
@@ -150,9 +145,7 @@ end
     end
 
     @testset "O/Pd(100) published nine-figure Hamiltonian" begin
-        # This is an energetic reproduction, rather than only a geometry
-        # check.  The 12x12 cell is large enough that every published motif
-        # is enumerated without winding around the periodic boundary.
+        # Use a 12×12 cell to avoid periodic overlap of the published motifs.
         L = 12
         base = AtomicLattice{1,SquareLattice}(
             lattice_atom="Pd", surface=:fcc100,
@@ -168,9 +161,7 @@ end
         p2x1 = _lit_configuration(base, (i, j) -> iseven(i))
         full = _lit_configuration(base, (i, j) -> true)
 
-        # Independent closed forms from the per-adsorbate figure
-        # multiplicities pin the AtomicLattice neighbour shells, motif
-        # embeddings, sign conversion, and energy evaluator together.
+        # Count pairs and larger clusters per O atom to get the expected energies.
         @test interacting_energy(sparse, hamiltonian).val ≈
               16 * (-1.249) atol=1e-10
         @test interacting_energy(p2x2, hamiltonian).val ≈

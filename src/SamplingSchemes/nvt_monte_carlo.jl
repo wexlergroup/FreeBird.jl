@@ -14,7 +14,8 @@ Parameters for the Metropolis Monte Carlo algorithm.
 e.g. (0.25, 0.75) means that the step size will decrease if the acceptance rate is below 0.25 and increase if it is above 0.75.
 - `random_seed::Int64`: The seed for the random number generator. The `monte_carlo_sampling`
 drivers seed the equilibration phase with `random_seed` and the production phase with
-`random_seed + 1`, so the two phases never share a random stream.
+`random_seed + 1`, so the two phases never share a random stream. For
+`AtomicLattice`, both seeds advance by two after each temperature.
 """
 mutable struct MetropolisMCParameters <: SamplingParameters
     temperatures::Vector{Float64}
@@ -109,68 +110,7 @@ function nvt_monte_carlo(
     random_seed::Int64;
     kb::Float64 = 8.617_333_262e-5  # eV K-1
 )
-    # Set the random seed
-    Random.seed!(random_seed)
-
-    # No liveset is built on this path, so run the setup checks here
-    AbstractLiveSets._warn_uncoupled_shells(lattice, h)
-    AbstractLiveSets._check_cluster_sites(h, lattice)
-    AbstractLiveSets._check_field_length(h, lattice)
-
-    energies = Vector{Float64}(undef, num_steps)
-    configurations = Vector{typeof(lattice)}(undef, num_steps)
-    # df = DataFrame(energy=Float64[], config=Vector{Vector{Bool}}[])
-    accepted_steps = 0
-
-    current_lattice = deepcopy(lattice)
-    current_energy = interacting_energy(current_lattice, h).val
-    
-    for i in 1:num_steps
-        
-        # Propose a swap in occupation state (only if it maintains constant N)
-        proposed_lattice = deepcopy(current_lattice)
-
-        # generate_random_new_lattice_sample!(proposed_lattice)
-        lattice_random_walk!(proposed_lattice)
-
-        # Calculate the proposed energy
-        proposed_energy = interacting_energy(proposed_lattice, h).val
-
-        # Metropolis-Hastings acceptance criterion
-        # kb = 8.617_333_262e-5  # eV K-1
-
-        ΔE = proposed_energy - current_energy
-        if ΔE < 0 || rand() < exp(-ΔE / (kb * temperature))
-            current_lattice = deepcopy(proposed_lattice)
-            current_energy = proposed_energy
-            accepted_steps += 1
-        end
-
-        # push!(df, (current_energy, deepcopy(current_lattice.components)))
-        energies[i] = current_energy
-        configurations[i] = deepcopy(current_lattice)
-    end
-
-    return energies, configurations, accepted_steps
-end
-
-"""Validated classical NVT entry point for an `AtomicLattice`."""
-function nvt_monte_carlo(
-    mc_routine::MCNewSample,
-    lattice::AtomicLattice,
-    h::ClassicalHamiltonian,
-    temperature::Float64,
-    num_steps::Int64,
-    random_seed::Int64;
-    kb::Float64=8.617_333_262e-5,
-)
-    _validate_atomic_nvt_inputs(temperature, num_steps, kb)
-    return invoke(
-        nvt_monte_carlo,
-        Tuple{MCNewSample,AbstractLattice,ClassicalHamiltonian,
-              Float64,Int64,Int64},
-        mc_routine, lattice, h, temperature, num_steps, random_seed;
-        kb=kb)
+    return _lattice_nvt_monte_carlo(lattice, h, temperature, num_steps, random_seed, kb)
 end
 
 """
@@ -190,32 +130,55 @@ function nvt_monte_carlo(
     random_seed::Int64;
     kb::Float64=8.617_333_262e-5,
 )
-    _validate_atomic_nvt_inputs(temperature, num_steps, kb)
+    return _lattice_nvt_monte_carlo(lattice, potential, temperature, num_steps, random_seed, kb)
+end
 
+function _lattice_nvt_monte_carlo(lattice, h, temperature, num_steps, random_seed, kb;
+                                  save_trajectory=true)
+    lattice isa AtomicLattice && _validate_atomic_nvt_inputs(temperature, num_steps, kb)
+
+    # Set the random seed
     Random.seed!(random_seed)
-    energies = Vector{Float64}(undef, num_steps)
-    configurations = Vector{typeof(lattice)}(undef, num_steps)
-    accepted_steps = 0
-    current_lattice = deepcopy(lattice)
-    current_energy = interacting_energy(current_lattice, potential).val
-    beta = 1.0 / (kb * temperature)
 
+    # No liveset is built on this path, so run the setup checks here
+    AbstractLiveSets._warn_uncoupled_shells(lattice, h)
+    AbstractLiveSets._check_cluster_sites(h, lattice)
+    AbstractLiveSets._check_field_length(h, lattice)
+
+    energies = Vector{Float64}(undef, num_steps)
+    configurations = Vector{typeof(lattice)}(undef, save_trajectory ? num_steps : 1)
+    accepted_steps = 0
+
+    current_lattice = deepcopy(lattice)
+    current_energy = interacting_energy(current_lattice, h).val
+    
     for i in 1:num_steps
+        
+        # Propose a swap in occupation state (only if it maintains constant N)
         proposed_lattice = deepcopy(current_lattice)
+
+        # generate_random_new_lattice_sample!(proposed_lattice)
         lattice_random_walk!(proposed_lattice)
-        changed = proposed_lattice.components != current_lattice.components
-        proposed_energy = changed ?
-            interacting_energy(proposed_lattice, potential).val : current_energy
-        delta_energy = proposed_energy - current_energy
-        if delta_energy < 0.0 || rand() < exp(-beta * delta_energy)
-            current_lattice = proposed_lattice
+
+        # Avoid calling the ASE calculator for a null move.
+        unchanged = h isa PyMLPotential && proposed_lattice.components == current_lattice.components
+        proposed_energy = unchanged ? current_energy : interacting_energy(proposed_lattice, h).val
+
+        # Metropolis-Hastings acceptance criterion
+        # kb = 8.617_333_262e-5  # eV K-1
+
+        ΔE = proposed_energy - current_energy
+        if ΔE < 0 || rand() < exp(-ΔE / (kb * temperature))
+            current_lattice = lattice isa AtomicLattice ? proposed_lattice : deepcopy(proposed_lattice)
             current_energy = proposed_energy
             accepted_steps += 1
         end
+
         energies[i] = current_energy
-        configurations[i] = deepcopy(current_lattice)
+        save_trajectory && (configurations[i] = deepcopy(current_lattice))
     end
 
+    save_trajectory || (configurations[1] = current_lattice)
     return energies, configurations, accepted_steps
 end
 
@@ -392,6 +355,9 @@ should be in Kelvin, and the units of the energy should be in eV (defined in the
 - `h::ClassicalHamiltonian`: The Hamiltonian containing the on-site and nearest-neighbor interaction energies.
 - `mc_params::MetropolisMCParameters`: The parameters for the Metropolis Monte Carlo algorithm.
 - `kb::Float64`: The Boltzmann constant in eV/K (default is 8.617333262e-5 eV/K).
+  For an `AtomicLattice` with another energy unit, give `kb` in that unit per
+  kelvin. A custom `nvt_monte_carlo` method must accept the `kb` keyword to
+  use a different value.
 
 # Returns
 - `energies::Vector{Float64}`: The energies of the system at each temperature.
@@ -406,6 +372,10 @@ function monte_carlo_sampling(
     mc_params::MetropolisMCParameters;
     kb::Float64 = 8.617333262e-5 # eV/K
 )
+    if lattice isa AtomicLattice && mc_routine isa MCNewSample
+        return _atomic_monte_carlo_sampling(mc_routine, lattice, h, mc_params; kb=kb)
+    end
+
     energies = Vector{Float64}(undef, length(mc_params.temperatures))
     cvs = Vector{Float64}(undef, length(mc_params.temperatures))
     acceptance_rates = Vector{Float64}(undef, length(mc_params.temperatures))
@@ -477,40 +447,63 @@ function _atomic_monte_carlo_sampling(
 )
     _validate_atomic_nvt_parameters(parameters, kb)
 
+    # The temperature loop needs every energy but only the final configuration.
+    base = potential isa SiteFieldLatticeHamiltonian ? potential.base : potential
+    function run_phase(start, temperature, steps, seed)
+        if base isa Union{GenericLatticeHamiltonian,MLatticeHamiltonian,
+                          ClusterLatticeHamiltonian,PyMLPotential}
+            return _lattice_nvt_monte_carlo(start, potential, temperature, steps, seed, kb;
+                                            save_trajectory=false)
+        end
+        # The generic method accepts kb even when a more specific override does not.
+        args = (routine, start, potential, temperature, steps, seed)
+        if isempty(Base.kwarg_decl(which(nvt_monte_carlo, typeof(args)))) ||
+           !hasmethod(nvt_monte_carlo, typeof(args), (:kb,))
+            kb == 8.617333262e-5 || throw(ArgumentError(
+                "a custom kb requires an nvt_monte_carlo method that accepts kb"))
+            return nvt_monte_carlo(args...)
+        end
+        return nvt_monte_carlo(args...; kb=kb)
+    end
+
     energies = Vector{Float64}(undef, length(parameters.temperatures))
     cvs = similar(energies)
     acceptance_rates = similar(energies)
     configurations = Vector{typeof(lattice)}(undef, length(parameters.temperatures))
-    current_lattice = deepcopy(lattice)
+    current_lattice = lattice
 
     for (i, temperature) in enumerate(parameters.temperatures)
+        # The final configuration carries over, so each temperature needs fresh draws.
+        seed = parameters.random_seed + 2 * (i - 1)
         production_start = if parameters.equilibrium_steps == 0
-            deepcopy(current_lattice)
+            current_lattice
         else
             equilibration_energies, equilibration_configurations,
-                equilibration_accepted = nvt_monte_carlo(
-                    routine, current_lattice, potential, temperature,
-                    parameters.equilibrium_steps, parameters.random_seed;
-                    kb=kb)
+                equilibration_accepted = run_phase(
+                    current_lattice, temperature, parameters.equilibrium_steps, seed)
             @info "Temperature: $temperature K, Equilibration energy: $(mean(equilibration_energies)), Variance: $(round(var(equilibration_energies); sigdigits=4)), Acceptance rate: $(round(equilibration_accepted / parameters.equilibrium_steps; sigdigits=4))"
             equilibration_configurations[end]
         end
 
         sampled_energies, sampled_configurations, sampled_accepted =
-            nvt_monte_carlo(
-                routine, production_start, potential, temperature,
-                parameters.sampling_steps, parameters.random_seed + 1;
-                kb=kb)
-        mean_energy = mean(sampled_energies)
-        energy_variance = var(sampled_energies)
+            run_phase(production_start, temperature, parameters.sampling_steps, seed + 1)
+        # Summing identical floats can round their mean away from the common value.
+        mean_energy = allequal(sampled_energies) ? first(sampled_energies) : mean(sampled_energies)
+        if !isfinite(mean_energy)
+            # The sum of finite samples can overflow even when their mean is finite.
+            mean_energy = sum(e -> e / parameters.sampling_steps, sampled_energies)
+        end
+        # Shift before taking the variance to resolve small gaps on top of
+        # a large slab energy. Scale before squaring to avoid overflow.
+        scale = temperature * sqrt(kb)
+        reference = first(sampled_energies)
         acceptance_rate = sampled_accepted / parameters.sampling_steps
         energies[i] = mean_energy
-        # Divide in stages so temperature^2 need not be representable.
-        cvs[i] = (energy_variance / temperature) / (kb * temperature)
+        cvs[i] = var((e - reference) / scale for e in sampled_energies)
         acceptance_rates[i] = acceptance_rate
         configurations[i] = sampled_configurations[end]
         current_lattice = sampled_configurations[end]
-        @info "Temperature: $temperature K, Energy: $mean_energy, Variance: $(round(energy_variance; sigdigits=4)), Cv: $(round(cvs[i]; sigdigits=4)), Acceptance rate: $(round(acceptance_rate; sigdigits=4))"
+        @info "Temperature: $temperature K, Energy: $mean_energy, Cv: $(round(cvs[i]; sigdigits=4)), Acceptance rate: $(round(acceptance_rate; sigdigits=4))"
     end
 
     return energies, configurations, cvs, acceptance_rates
@@ -521,24 +514,14 @@ end
                          potential::PyMLPotential, parameters; kb=...)
 
 Run fixed-composition Metropolis sampling for an `AtomicLattice` over the
-temperature ladder in `parameters`.
+temperature ladder in `parameters`. Temperature `i` uses seeds
+`random_seed + 2(i - 1)` for equilibration and `random_seed + 2(i - 1) + 1`
+for production, even when equilibration is skipped.
 """
 function monte_carlo_sampling(
     routine::MCNewSample,
     lattice::AtomicLattice,
     potential::PyMLPotential,
-    parameters::MetropolisMCParameters;
-    kb::Float64=8.617333262e-5,
-)
-    return _atomic_monte_carlo_sampling(
-        routine, lattice, potential, parameters; kb=kb)
-end
-
-"""Run fixed-composition sampling for an `AtomicLattice` classical model."""
-function monte_carlo_sampling(
-    routine::MCNewSample,
-    lattice::AtomicLattice,
-    potential::ClassicalHamiltonian,
     parameters::MetropolisMCParameters;
     kb::Float64=8.617333262e-5,
 )

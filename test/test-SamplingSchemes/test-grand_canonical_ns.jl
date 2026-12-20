@@ -386,6 +386,42 @@ FreeBird.EnergyEval.interacting_energy(lattice::AtomicLattice,
         rm("test_gc.ls", force=true)
     end
 
+    @testset "AtomicLattice GC drivers reject multiple species before initialization" begin
+        lattice = AtomicLattice{2,SquareLattice}(
+            lattice_atom="Pd", supercell_dimensions=(2, 2, 1),
+            lattice_constant=3.947, periodicity=(true, true, false),
+            adsorbate_atoms=["H", "O"], components=[1, 1],
+            num_nearest_neighbors=0, type_of_sites=["ontop"])
+        pair = GenericLatticeHamiltonian(0.0, Float64[], u"eV")
+        h = MLatticeHamiltonian(2, [pair, pair, pair])
+        for (driver, params) in (
+                (grand_canonical_nested_sampling,
+                 GrandCanonicalNestedSamplingParameters(init_occupation_p=0.0)),
+                (ideal_gas_referenced_nested_sampling,
+                 IdealGasReferencedGCNSParameters(reference_fugacity=1e-12)))
+            walkers = [LatticeWalker(deepcopy(lattice); energy=1.25u"eV", iter=7)
+                       for _ in 1:2]
+            liveset = LatticeGasWalkers(walkers, h; assign_energy=false)
+            @test_throws ArgumentError driver(
+                liveset, params, 1, MCGrandCanonicalMoves(), SaveEveryN())
+            @test all(w.configuration.components == lattice.components for w in walkers)
+            @test all(w.energy == 1.25u"eV" && w.iter == 7 for w in walkers)
+        end
+
+        # The configuration can be replaced after the live set was constructed.
+        single = AtomicLattice{1,SquareLattice}(
+            lattice_atom="Pd", supercell_dimensions=(2, 2, 1),
+            lattice_constant=3.947, periodicity=(true, true, false),
+            adsorbate_atoms=["H"], components=[1],
+            num_nearest_neighbors=0, type_of_sites=["ontop"])
+        liveset = LatticeGasWalkers(replicate_walkers(single, 2), pair)
+        liveset.walkers[2].configuration = lattice
+        before = deepcopy(single.components)
+        @test_throws ArgumentError SamplingSchemes._init_gc_walkers!(
+            liveset, GrandCanonicalNestedSamplingParameters(init_occupation_p=0.0))
+        @test first(liveset.walkers).configuration.components == before
+    end
+
     @testset "AtomicLattice GCNS and output smoke test" begin
         template = AtomicLattice{1,SquareLattice}(
             lattice_atom="Pd",
@@ -397,6 +433,8 @@ FreeBird.EnergyEval.interacting_energy(lattice::AtomicLattice,
             num_nearest_neighbors=2,
             type_of_sites=["hollow"])
         walkers = [LatticeWalker(deepcopy(template)) for _ in 1:8]
+        onsite = GenericLatticeHamiltonian(1u"eV", typeof(1u"eV")[])
+        @test SamplingSchemes._perturbation_energy_bound(onsite, template) === 16.0
         liveset = LatticeGasWalkers(walkers, AtomicLatticeSmokeHamiltonian())
         params = GrandCanonicalNestedSamplingParameters(
             mc_steps=10, chemical_potential=-0.02,
@@ -510,10 +548,7 @@ FreeBird.EnergyEval.interacting_energy(lattice::AtomicLattice,
         @test isfinite(walked.energy.val)
         @test sum(values(move_stats)) >= 1
 
-        # The neighbor-guided insertion channel is available with the same
-        # AtomicLattice/PyMLPotential pairing. Force its channel draw so this
-        # remains a dispatch-and-energy-evaluation test rather than a
-        # probabilistic coverage assertion.
+        # Force a contact-biased insertion attempt with the ASE calculator.
         biased_walker = deepcopy(first(walkers))
         Random.seed!(20260916)
         _, _, biased_walker, _, _, biased_stats = MC_grand_canonical_walk!(
@@ -603,7 +638,7 @@ FreeBird.EnergyEval.interacting_energy(lattice::AtomicLattice,
         @test_throws DimensionMismatch gc_thermodynamic_stats(
             1.0, [0.5], [0.0, 1.0], [0.0, 1.0], [0, 1], 0.0)
     end
-
+ 
     # ================================================================
     @testset "Validation against exact grand-canonical enumeration" begin
         # 4x4 lattice, NN interactions only, single component
@@ -681,7 +716,7 @@ FreeBird.EnergyEval.interacting_energy(lattice::AtomicLattice,
         # Compute NS thermodynamic stats
         mean_E_ns, Cv_ns, mean_N_ns = gc_thermodynamic_stats(
             df, [beta_test], n_walkers, mu_val)
-
+ 
         # Compare with exact values (generous tolerances for stochastic algorithm)
         @test mean_E_ns[1] ≈ exact_mean_E rtol=0.3
         @test mean_N_ns[1] ≈ exact_mean_N rtol=0.3
@@ -1182,6 +1217,7 @@ FreeBird.EnergyEval.interacting_energy(lattice::AtomicLattice,
         ls_v = LatticeGasWalkers(ws_v, ll_ham; assign_energy=false)
         @test_throws ArgumentError SamplingSchemes._validate_observables(
             [:swap_attempted => cfg -> 0.0], ls_v)
+
         # Swap-acceptance decay diagnostic, post-accounting-fix semantics:
         # the effective (null-excluded) swap acceptance in the final descent
         # quartile sits well below its first-quartile value. Calibration

@@ -107,19 +107,51 @@ function interacting_energy(lattice::SLattice, h::GenericLatticeHamiltonian{N,U}
     return e_interaction + e_adsorption
 end
 
+# Widen before summing or negating. An unsigned removal would otherwise wrap.
+_coupling(::SLattice, x) = x
+function _coupling(::AtomicLattice, x)
+    v = ustrip(x)
+    v isa Union{Unsigned,Float16,Float32} && return Float64(v) * unit(x)
+    # Keep integer bond sums exact even when the total exceeds a machine integer.
+    return v isa Signed ? widemul(1, v) * unit(x) : x
+end
+
+function _atomic_pair_energy(lattice, h::GenericLatticeHamiltonian{N}, i, j=i) where N
+    a, b = lattice.components[i], lattice.components[j]
+    neighbors = lattice.neighbors
+    if !(ustrip(h.on_site_interaction) isa Union{Integer,Float16,Float32})
+        return i == j ? lattice_interaction_energy(a, neighbors, h) :
+                        inter_component_energy(a, b, neighbors, h)
+    end
+
+    # Same-species bonds appear twice. Count first to avoid fractional couplings.
+    _check_shell_counts(neighbors, N)
+    energy = zero(_coupling(lattice, h.on_site_interaction))
+    for n in 1:N
+        bonds = 0
+        for site in eachindex(a)
+            a[site] && (bonds += count(k -> b[k], neighbors[site][n]))
+        end
+        i == j && (bonds ÷= 2)
+        energy += bonds * _coupling(lattice, h.nth_neighbor_interactions[n])
+    end
+    return energy
+end
+
 """
     interacting_energy(lattice::AtomicLattice{1}, h::GenericLatticeHamiltonian)
 
 Evaluate the same single-component lattice Hamiltonian on an atomic adsorption
 lattice. Every entry of `all_sites` is an adsorption site, so the on-site term
-applies to every occupied component-mask entry.
+applies to every occupied component-mask entry. For unsigned integer,
+`Float16` and `Float32` couplings, the calculation uses `Float64` to keep
+removal energies signed and reduce rounding errors.
 """
 function interacting_energy(lattice::AtomicLattice{1},
                             h::GenericLatticeHamiltonian{N,U}) where {N,U}
     AbstractWalkers._validate_atomic_components(lattice)
-    e_interaction::U = lattice_interaction_energy(
-        lattice.components[1], lattice.neighbors, h)
-    e_adsorption::U = sum(lattice.components[1]) * h.on_site_interaction
+    e_interaction = _atomic_pair_energy(lattice, h, 1)
+    e_adsorption = sum(lattice.components[1]) * _coupling(lattice, h.on_site_interaction)
     return e_interaction + e_adsorption
 end
 
@@ -142,7 +174,8 @@ embedding referencing a site beyond the occupation vector must raise a
 `BoundsError` rather than read memory (the liveset constructor validates
 this once up front).
 """
-function cluster_energy(occupations::Vector{Bool}, c::ClusterInteraction{K,U}) where {K,U}
+function cluster_energy(occupations::Vector{Bool}, c::ClusterInteraction{K,U},
+                        coupling=c.coupling) where {K,U}
     n = 0
     for emb in c.embeddings
         occupied = true
@@ -154,31 +187,23 @@ function cluster_energy(occupations::Vector{Bool}, c::ClusterInteraction{K,U}) w
         end
         n += occupied ? 1 : 0
     end
-    return n * c.coupling
+    return n * coupling
 end
 
 """
-    interacting_energy(lattice::SLattice, h::ClusterLatticeHamiltonian{N,U})
+    interacting_energy(lattice::Union{SLattice,AtomicLattice{1}}, h::ClusterLatticeHamiltonian{N,U})
 
 Total energy under a multi-body lattice Hamiltonian: the wrapped pair
 part (on-site + `N` pair shells, evaluated exactly as for a bare
 `GenericLatticeHamiltonian`) plus every cluster figure's contribution.
-Single-component (`SLattice`) configurations only.
+Requires a single-component `SLattice` or `AtomicLattice`.
 """
-function interacting_energy(lattice::SLattice, h::ClusterLatticeHamiltonian{N,U}) where {N,U}
+function interacting_energy(lattice::Union{SLattice,AtomicLattice{1}},
+                            h::ClusterLatticeHamiltonian{N,U}) where {N,U}
     e = interacting_energy(lattice, h.pair_ham)
     occ = lattice.components[1]
     for c in h.clusters
-        e += cluster_energy(occ, c)
-    end
-    return e
-end
-
-function interacting_energy(lattice::AtomicLattice{1},
-                            h::ClusterLatticeHamiltonian{N,U}) where {N,U}
-    e = interacting_energy(lattice, h.pair_ham)
-    for c in h.clusters
-        e += cluster_energy(lattice.components[1], c)
+        e += cluster_energy(occ, c, _coupling(lattice, c.coupling))
     end
     return e
 end
@@ -194,8 +219,9 @@ silently summing a truncated or padded range; the liveset constructor and
 the raw-lattice sampler entry points validate the length once up front,
 with a descriptive error.
 """
-function site_field_energy(occupations::Vector{Bool}, field::Vector{U}) where U
-    e::U = zero(U)
+function site_field_energy(occupations::Vector{Bool}, field::Vector{U},
+                           initial=zero(U)) where U
+    e::typeof(initial) = initial
     for i in eachindex(occupations, field)
         if occupations[i]
             e += field[i]
@@ -219,10 +245,15 @@ function interacting_energy(lattice::SLattice, h::SiteFieldLatticeHamiltonian{H,
     return e_base + e_field
 end
 
+"""
+    interacting_energy(lattice::AtomicLattice{1}, h::SiteFieldLatticeHamiltonian)
+
+Add the field at each occupied adsorption site to the energy of the base Hamiltonian.
+"""
 function interacting_energy(lattice::AtomicLattice{1},
                             h::SiteFieldLatticeHamiltonian{H,U}) where {H,U}
-    e_base::U = interacting_energy(lattice, h.base)
-    e_field::U = site_field_energy(lattice.components[1], h.field)
+    e_base = interacting_energy(lattice, h.base)
+    e_field = site_field_energy(lattice.components[1], h.field, _coupling(lattice, zero(U)))
     return e_base + e_field
 end
 
@@ -269,40 +300,65 @@ function site_flip_delta(lattice::SLattice, h::GenericLatticeHamiltonian{N,U},
     return sgn * acc
 end
 
+"""
+    site_flip_delta(lattice::AtomicLattice{1}, h::GenericLatticeHamiltonian, site::Int)
+
+Return the energy change from flipping one adsorption site. The pair sum
+visits only that site's neighbors. Each call also checks the geometry,
+neighbor lists and occupancy masks of the entire lattice.
+"""
 function site_flip_delta(lattice::AtomicLattice{1},
                          h::GenericLatticeHamiltonian{N,U}, site::Int) where {N,U}
     AbstractWalkers._validate_atomic_components(lattice)
+    return _walk_flip_delta(lattice, h, site)
+end
+
+# Pair walks validate the lattice on entry and only change occupations.
+_walk_flip_delta(lattice, h, site) = site_flip_delta(lattice, h, site)
+_walk_flip_delta(lattice::AtomicLattice{1}, h::MLatticeHamiltonian{1}, site::Int) =
+    _walk_flip_delta(lattice, h.Hamiltonians[1, 1], site)
+
+function _walk_flip_delta(lattice::AtomicLattice{1},
+                          h::GenericLatticeHamiltonian{N,U}, site::Int) where {N,U}
     checkbounds(lattice.components[1], site)
     _check_shell_counts(lattice.neighbors, N)
     occ = lattice.components[1]
     sgn = occ[site] ? -1 : 1
-    acc::U = h.on_site_interaction
+    acc = _coupling(lattice, h.on_site_interaction)
     nbrs = lattice.neighbors[site]
     for n in 1:N
-        Jn = h.nth_neighbor_interactions[n]
+        Jn = _coupling(lattice, h.nth_neighbor_interactions[n])
+        self_images = 0
         for j in nbrs[n]
             if j == site
-                acc += Jn / 2
+                self_images += 1
             elseif occ[j]
                 acc += Jn
             end
         end
+        acc += (self_images ÷ 2) * Jn
     end
     return sgn * acc
 end
 
 """
-    site_flip_delta(lattice, h::MLatticeHamiltonian, site::Int)
+    site_flip_delta(lattice::SLattice, h::MLatticeHamiltonian{C,N,U}, site::Int) where {C,N,U}
 
 Single-component delta under a multi-component Hamiltonian: delegates to
 `h.Hamiltonians[1, 1]`, matching the corresponding `interacting_energy`
-methods for `SLattice` and `AtomicLattice{1}`.
+method for `SLattice`.
 """
 function site_flip_delta(lattice::SLattice, h::MLatticeHamiltonian{C,N,U},
                          site::Int) where {C,N,U}
     return site_flip_delta(lattice, h.Hamiltonians[1, 1], site)
 end
 
+"""
+    site_flip_delta(lattice::AtomicLattice{1}, h::MLatticeHamiltonian{1}, site::Int)
+
+Use `h.Hamiltonians[1, 1]` to calculate the energy change of flipping one
+adsorption site on a single-component `AtomicLattice`.
+"""
 function site_flip_delta(lattice::AtomicLattice{1},
                          h::MLatticeHamiltonian{1,N,U},
                          site::Int) where {N,U}
@@ -310,24 +366,18 @@ function site_flip_delta(lattice::AtomicLattice{1},
 end
 
 """
-    site_flip_delta(lattice::SLattice, h::SiteFieldLatticeHamiltonian{H,U}, site::Int) where {H,U}
+    site_flip_delta(lattice::Union{SLattice,AtomicLattice{1}}, h::SiteFieldLatticeHamiltonian{H,U}, site::Int) where {H,U}
 
 Delta under the site-field wrapper: the base Hamiltonian's delta plus the
 signed field entry of the flipped site, mirroring the wrapper's
 `interacting_energy` method.
 """
-function site_flip_delta(lattice::SLattice, h::SiteFieldLatticeHamiltonian{H,U},
+function site_flip_delta(lattice::Union{SLattice,AtomicLattice{1}},
+                         h::SiteFieldLatticeHamiltonian{H,U},
                          site::Int) where {H,U}
     base_delta = site_flip_delta(lattice, h.base, site)
     sgn = lattice.components[1][site] ? -1 : 1
-    return base_delta + sgn * h.field[site]
-end
-
-function site_flip_delta(lattice::AtomicLattice{1},
-                         h::SiteFieldLatticeHamiltonian{H,U}, site::Int) where {H,U}
-    base_delta = site_flip_delta(lattice, h.base, site)
-    sgn = lattice.components[1][site] ? -1 : 1
-    return base_delta + sgn * h.field[site]
+    return base_delta + sgn * _coupling(lattice, h.field[site])
 end
 
 """
@@ -359,7 +409,7 @@ function cluster_flip_count(occupations::Vector{Bool}, c::ClusterInteraction{K,U
 end
 
 """
-    site_flip_delta(lattice::SLattice, h::ClusterLatticeHamiltonian{N,U}, site::Int) where {N,U}
+    site_flip_delta(lattice::Union{SLattice,AtomicLattice{1}}, h::ClusterLatticeHamiltonian{N,U}, site::Int) where {N,U}
 
 Exact energy change from flipping the occupancy of `site` under a
 multi-body lattice Hamiltonian: the wrapped pair part's delta (the
@@ -371,24 +421,15 @@ fills, negative when it empties). Mirrors the `interacting_energy` method
 for the cluster Hamiltonian term by term, so the two agree to the
 single-flip rounding class.
 """
-function site_flip_delta(lattice::SLattice, h::ClusterLatticeHamiltonian{N,U},
+function site_flip_delta(lattice::Union{SLattice,AtomicLattice{1}},
+                         h::ClusterLatticeHamiltonian{N,U},
                          site::Int) where {N,U}
     occ = lattice.components[1]
     sgn = occ[site] ? -1 : 1
-    acc::U = zero(U)
+    initial = _coupling(lattice, zero(U))
+    acc::typeof(initial) = initial
     for c in h.clusters
-        acc += cluster_flip_count(occ, c, site) * c.coupling
-    end
-    return site_flip_delta(lattice, h.pair_ham, site) + sgn * acc
-end
-
-function site_flip_delta(lattice::AtomicLattice{1},
-                         h::ClusterLatticeHamiltonian{N,U}, site::Int) where {N,U}
-    occ = lattice.components[1]
-    sgn = occ[site] ? -1 : 1
-    acc::U = zero(U)
-    for c in h.clusters
-        acc += cluster_flip_count(occ, c, site) * c.coupling
+        acc += cluster_flip_count(occ, c, site) * _coupling(lattice, c.coupling)
     end
     return site_flip_delta(lattice, h.pair_ham, site) + sgn * acc
 end
@@ -421,21 +462,23 @@ function interacting_energy(lattice::MLattice{C,G}, h::MLatticeHamiltonian{C,N,U
     return interaction_energy + adsorption_energy
 end
 
-"""Evaluate a multi-component lattice Hamiltonian on an `AtomicLattice`."""
+"""
+    interacting_energy(lattice::AtomicLattice{C,G}, h::MLatticeHamiltonian{C,N,U})
+
+Return the sum of the on-site and pair interaction energies for all `C`
+adsorbate species.
+"""
 function interacting_energy(lattice::AtomicLattice{C,G},
                             h::MLatticeHamiltonian{C,N,U}) where {C,G,N,U}
     AbstractWalkers._validate_atomic_components(lattice)
-    adsorption_energy = zero(U)
-    interaction_energy = zero(U)
+    adsorption_energy = _coupling(lattice, zero(U))
+    interaction_energy = zero(adsorption_energy)
     for i in 1:C
         ham = h.Hamiltonians[i, i]
-        interaction_energy += lattice_interaction_energy(
-            lattice.components[i], lattice.neighbors, ham)
-        adsorption_energy += sum(lattice.components[i]) * ham.on_site_interaction
+        interaction_energy += _atomic_pair_energy(lattice, ham, i)
+        adsorption_energy += sum(lattice.components[i]) * _coupling(lattice, ham.on_site_interaction)
         for j in (i + 1):C
-            interaction_energy += inter_component_energy(
-                lattice.components[i], lattice.components[j], lattice.neighbors,
-                h.Hamiltonians[i, j])
+            interaction_energy += _atomic_pair_energy(lattice, h.Hamiltonians[i, j], i, j)
         end
     end
     return interaction_energy + adsorption_energy

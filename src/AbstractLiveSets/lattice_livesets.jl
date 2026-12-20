@@ -3,11 +3,9 @@ abstract type LatticeWalkers <: AbstractLiveSet end
 
 
 """
-    assign_energy!(walker::LatticeWalker{C}, energy_model; perturb_energy::Float64=0.0)
+    assign_energy!(walker::LatticeWalker{C}, hamiltonian::ClassicalHamiltonian; perturb_energy::Float64=0.0)
 
-Assigns energy to the given `walker` based on a lattice Hamiltonian or, for an
-`AtomicLattice`, a `PyMLPotential`. If `perturb_energy` is non-zero, a small
-random perturbation is added to the energy.
+Assigns energy to the given `walker` based on the `hamiltonian`. If `perturb_energy` is non-zero, a small random perturbation is added to the energy.
 
 The energy comes from `interacting_energy(walker.configuration, hamiltonian)`, which must return an energy-dimensioned `Unitful.Quantity` (eV-convertible); a method returning anything else, e.g. a plain `Float64` from a custom Hamiltonian, raises a descriptive `ArgumentError` here rather than a `DimensionError` from the assignment arithmetic. This is the one return-type obligation of the custom-Hamiltonian extension contract (see the Custom Hamiltonians documentation page).
 
@@ -35,6 +33,12 @@ function assign_energy!(walker::LatticeWalker{C}, hamiltonian::ClassicalHamilton
     return walker
 end
 
+"""
+    assign_energy!(walker::LatticeWalker, potential::PyMLPotential; perturb_energy=0.0)
+
+Set an AtomicLattice walker's energy using the ASE calculator and optional
+uniform energy perturbation.
+"""
 function assign_energy!(walker::LatticeWalker{C}, potential::PyMLPotential;
                         perturb_energy::Float64=0.0) where C
     walker.configuration isa AtomicLattice || throw(ArgumentError(
@@ -142,6 +146,30 @@ function _warn_uncoupled_shells(walkers::Vector{<:LatticeWalker}, hamiltonian)
     return _warn_uncoupled_shells(walkers[1].configuration, hamiltonian)
 end
 
+function _check_atomic_liveset(walkers::Vector{LatticeWalker{C}}) where C
+    isempty(walkers) && return nothing
+    reference = first(walkers).configuration
+    mask_storage = Set{UInt}()
+    for walker in walkers
+        lattice = walker.configuration
+        lattice isa AtomicLattice{C} ||
+            throw(ArgumentError("expected an AtomicLattice{$C} in every walker"))
+        AbstractWalkers._validate_atomic_components(lattice)
+        lattice.geometry_fingerprint == reference.geometry_fingerprint &&
+            lattice.adsorbate_atoms == reference.adsorbate_atoms &&
+            lattice.adsorbate_height == reference.adsorbate_height ||
+            throw(ArgumentError("walkers must share the same adsorption lattice and species"))
+        for mask in lattice.components
+            # A reshaped vector can share storage with a different mask.
+            storage = only(Base.dataids(mask))
+            storage in mask_storage && throw(ArgumentError(
+                "walkers must own independent occupations; use replicate_walkers"))
+            push!(mask_storage, storage)
+        end
+    end
+    return nothing
+end
+
 """
     struct LatticeGasWalkers <: LatticeWalkers
 
@@ -153,8 +181,14 @@ The `LatticeGasWalkers` struct represents a collection of lattice walkers for a 
   associated with the walkers. Python-backed ML potentials are supported only
   when every walker contains an `AtomicLattice`.
 
+Walkers containing an `AtomicLattice` must have the same geometry, ordered adsorbate species and
+adsorption height. Each walker returned by `replicate_walkers` starts with
+the same occupied sites. Changing one walker leaves the others unchanged.
+For fixed-composition sampling, use the same number of atoms of each species
+in every walker. Grand-canonical sampling allows different occupations.
+
 # Constructors
-- `LatticeGasWalkers(walkers::Vector{LatticeWalker{C}}, energy_model; assign_energy=true, perturb_energy::Float64=0.0)`: Constructs a `LatticeGasWalkers` object with the given walkers and energy model. If `assign_energy` is `true`, the provided model assigns each walker's energy. The optional `perturb_energy` parameter adds a small perturbation to the assigned energy.
+- `LatticeGasWalkers(walkers::Vector{LatticeWalker{C}}, hamiltonian::Union{ClassicalHamiltonian,PyMLPotential}; assign_energy=true, perturb_energy::Float64=0.0)`: Constructs a new `LatticeGasWalkers` object with the given walkers and Hamiltonian. If `assign_energy` is `true`, the energy of each walker is assigned using the provided Hamiltonian. The optional `perturb_energy` parameter can be used to add a small perturbation to the assigned energy.
 
 """
 struct  LatticeGasWalkers <: LatticeWalkers
@@ -166,13 +200,8 @@ struct  LatticeGasWalkers <: LatticeWalkers
         assign_energy=true,
         perturb_energy::Float64=0.0,
     ) where C
-        if hamiltonian isa PyMLPotential &&
-           any(!(walker.configuration isa AtomicLattice) for walker in walkers)
-            bad = first(walker.configuration for walker in walkers
-                        if !(walker.configuration isa AtomicLattice))
-            throw(ArgumentError(
-                "PyMLPotential lattice livesets require AtomicLattice " *
-                "configurations; got $(typeof(bad))"))
+        if hamiltonian isa PyMLPotential || any(w -> w.configuration isa AtomicLattice, walkers)
+            _check_atomic_liveset(walkers)
         end
         _warn_uncoupled_shells(walkers, hamiltonian)
         isempty(walkers) || _check_cluster_sites(hamiltonian, walkers[1].configuration)
@@ -217,7 +246,6 @@ function print_lattice_walker_in_walkers(io::IO, walker::LatticeWalker{C}) where
             println(io, "          ", component)
         end
     elseif walker.configuration isa AtomicLattice
-        # Render occupation data through the shared lattice interface.
         print(io, "      ")
         AbstractWalkers.print_occupation(io, walker.configuration)
         println(io)

@@ -47,9 +47,8 @@
                 expected = [configuration .== 1 for configuration in configurations]
                 results = SamplingSchemes.enumerate_lattices(lattice)
                 @test [result.components[1] for result in results] == expected
-                @test all(result -> count(result.components[1]) == number_occupied,
-                          results)
-                @test all(result -> result.ase_dirty, results)
+                @test all(result -> !AbstractWalkers.pyis(result.ase_lattice,
+                                                         lattice.ase_lattice), results)
                 @test all(result -> result.components[1] !== lattice.components[1],
                           results)
                 @test count(lattice.components[1]) == number_occupied

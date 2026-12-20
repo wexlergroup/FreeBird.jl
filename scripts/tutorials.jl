@@ -226,8 +226,8 @@ plot(Ts, cvs./kb, xlabel="Temperature (K)", ylabel="Heat Capacity (\$k_B\$)", la
 
 # ### Creating a surface
 
-# The following example creates four hollow sites above a 2×2 Pd(100) slab and
-# places one oxygen atom on them:
+# The example places one oxygen atom on one of the four hollow sites above
+# a 2×2 Pd(100) slab.
 
 atomic = AtomicLattice{1,SquareLattice}(
     lattice_atom="Pd",
@@ -243,26 +243,33 @@ atomic = AtomicLattice{1,SquareLattice}(
 );
 (num_sites(atomic), occupied_site_count(atomic))
 
-# `components=[1]` places one oxygen atom on the lattice. You can instead use
-# `coverage` to initialize a fraction of the sites. The `type_of_sites` argument
-# selects site families such as `"ontop"`, `"bridge"`, or `"hollow"` when they
-# are available on the chosen surface.
-# Each selected family contributes independent candidate sites, and `coverage`
-# is the occupied fraction of their combined count. Selecting several families
-# does not prohibit simultaneous occupation of nearby sites from different
-# families; use an energy model with the required repulsion or select one family.
-# `image_multiplicity=true` makes this deliberately small periodic cell retain
-# every periodic-image bond in each neighbor shell.
+# Here, `components=[1]` places one oxygen atom at random on one of the four
+# hollow sites. To occupy the first site, use `components=[[true, false, false, false]]`.
+# You can also specify the occupied fraction with `coverage`.
+#
+# For this 2×2 surface, we set `image_multiplicity=true` to include each
+# periodic image in the neighbor list.
+#
+# Now, let's use the same Hamiltonian to enumerate the four configurations.
 
-# Supported surfaces include low-index fcc, bcc, hcp, and diamond faces. The
-# geometry type must match the surface: for example, `fcc100` uses
-# `SquareLattice`, `fcc111` uses `TriangularLattice`, and stepped or rectangular
-# faces use `GenericLattice`. See [`AtomicLattice`](@ref) for the complete list.
+atomic_df, atomic_ls = exact_enumeration(atomic, ham);
+atomic_df.energy
+
+# Each configuration has an energy of −0.04 eV. The oxygen atom has no
+# occupied neighbors in the first two shells, so only the on-site energy
+# contributes.
+#
+# We can save these walkers and read them back using `write_walkers` and
+# `read_walkers`.
+
+write_walkers("pd100.extxyz", atomic_ls.walkers)
+walkers = read_walkers("pd100.extxyz");
+length(walkers)
 
 # ### Adding multiple adsorbate species
 
-# Set `C` to the number of species and give one particle count per species. This
-# example places one oxygen and one hydrogen atom on the Pd surface:
+# Set `C` to the number of species and list counts in the same order as
+# `adsorbate_atoms`. Here the Pd surface carries one oxygen and one hydrogen.
 
 binary_atomic = AtomicLattice{2,SquareLattice}(
     lattice_atom="Pd",
@@ -278,19 +285,19 @@ binary_atomic = AtomicLattice{2,SquareLattice}(
 );
 occupied_site_count(binary_atomic)
 
+# To inspect the ASE structure after changing occupations, call
+# [`sync_ase_lattice!`](@ref) before reading `binary_atomic.ase_lattice`.
+#
+# You can combine site families such as `"ontop"`, `"bridge"` and `"hollow"`.
+# Two nearby sites can both be occupied, so include any required repulsion
+# in the energy model.
+
 # ### Choosing an energy model
 
-# A single-species atomic lattice can use a
-# [`GenericLatticeHamiltonian`](@ref). Here we enumerate every arrangement of
-# the one oxygen atom created above:
+# For NVT sampling with `atomic` and `ham`, the energies are in eV, so we
+# can use the default value of `kb`.
 
-atomic_ham = GenericLatticeHamiltonian(
-    -0.04, [-0.01, -0.0025], u"eV")
-atomic_df, atomic_ls = exact_enumeration(atomic, atomic_ham);
-length(atomic_df.energy)
-
-# Use [`ICETHamiltonian`](@ref) for a compatible one-species fcc(100) cluster
-# expansion. Use [`PyMLPotential`](@ref) when an ASE calculator should evaluate
+# Use [`PyMLPotential`](@ref) when an ASE calculator should evaluate
 # the complete atomic structure. [Using Machine Learning Interatomic Potentials
 # (MLIPs) in FreeBird](@ref) shows how to configure an MLIP for
 # fixed-particle-number lattice sampling.

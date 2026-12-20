@@ -432,13 +432,13 @@ function _validate_atomic_append(filename, walker::LatticeWalker{C}) where C
 end
 
 function _append_atomic_frames(io, path, separator)
-    original_size = filesize(io)
+    original_size = position(seekend(io))
     expected_size = original_size + sizeof(separator) + filesize(path)
     try
         write(io, separator)
         open(input -> write(io, input), path)
         flush(io)
-        filesize(io) == expected_size || error("Incomplete AtomicLattice checkpoint append")
+        position(seekend(io)) == expected_size || error("Incomplete AtomicLattice checkpoint append")
     catch
         truncate(io, original_size)
         rethrow()

@@ -469,6 +469,9 @@ mutable struct MLattice{C,G} <: AbstractLattice
     end
 end
 
+include("atomic_geometry.jl")
+include("atomic_lattice.jl")
+
 """
     split_into_subarrays(arr::AbstractVector, N::Int)
 
@@ -1605,7 +1608,8 @@ function motif_distances(coords::AbstractVector{<:Tuple})
 end
 
 """
-    enumerate_motif_embeddings(lattice::MLattice, distances::AbstractVector{<:Real};
+    enumerate_motif_embeddings(lattice::Union{MLattice,AtomicLattice},
+                               distances::AbstractVector{<:Real};
                                tol::Float64=1e-6,
                                expected_count::Union{Int,Nothing}=nothing)
         -> Vector{NTuple{K,Int}}
@@ -1615,10 +1619,11 @@ motif is declared by the sorted multiset of its pairwise minimum-image
 distances (`K` is inferred from the multiset length: 1 → pair, 3 → trio,
 6 → quattro, 10 → quinto); [`motif_distances`](@ref) builds the multiset
 from a coordinate template. Distances are compared with absolute tolerance
-`tol`, using the same minimum-image kernel as `compute_neighbors`, so
-embeddings follow the identical torus convention as the pair shells: one
-entry per unordered site set whose distances match, in canonical strictly
-increasing order — the form [`ClusterInteraction`](@ref) requires.
+`tol`. For an `MLattice`, the same minimum-image kernel as `compute_neighbors`
+is used, so embeddings follow the same torus convention as the pair shells.
+For an `AtomicLattice`, distances are measured in the surface plane.
+Each matching set of sites is counted once, in strictly increasing order
+as required by [`ClusterInteraction`](@ref).
 
 Diagnostics:
 - The total embedding count and the count per site are logged (`@info`).
@@ -1647,7 +1652,8 @@ site permutation, which excludes homometric aliases while preserving the
 torus counting convention. For `K ≤ 3` the multiset determines the figure
 and the two methods agree.
 """
-function enumerate_motif_embeddings(lattice::MLattice, distances::AbstractVector{<:Real};
+function enumerate_motif_embeddings(lattice::Union{MLattice,AtomicLattice},
+                                    distances::AbstractVector{<:Real};
                                     tol::Float64=1e-6,
                                     expected_count::Union{Int,Nothing}=nothing)
     npairs = length(distances)
@@ -1669,7 +1675,8 @@ function enumerate_motif_embeddings(lattice::MLattice, distances::AbstractVector
 end
 
 """
-    enumerate_motif_embeddings(lattice::MLattice, coords::AbstractVector{<:Tuple};
+    enumerate_motif_embeddings(lattice::Union{MLattice,AtomicLattice},
+                               coords::AbstractVector{<:Tuple};
                                tol=1e-6, expected_count=nothing)
 
 Template method: declare the motif by its site coordinates (as accepted by
@@ -1678,7 +1685,8 @@ minimum-image distance matrix matches the template's under some site
 permutation. This is the recommended method for `K ≥ 4`, where a distance
 multiset alone does not determine the figure (homometric figures).
 """
-function enumerate_motif_embeddings(lattice::MLattice, coords::AbstractVector{<:Tuple};
+function enumerate_motif_embeddings(lattice::Union{MLattice,AtomicLattice},
+                                    coords::AbstractVector{<:Tuple};
                                     tol::Float64=1e-6,
                                     expected_count::Union{Int,Nothing}=nothing)
     K = length(coords)
@@ -1725,7 +1733,22 @@ function _matches_template(sites::Vector{Int}, dist, T::Matrix{Float64}, tol::Fl
     return assign(1)
 end
 
-function _enumerate_motif_core(lattice::MLattice, distances::Vector{Float64}, K::Int,
+function _motif_geometry(lattice::MLattice)
+    dims = lattice.supercell_dimensions
+    scv = lattice.lattice_vectors * Diagonal([dims[1], dims[2], dims[3]])
+    return scv, inv(scv), lattice.positions, lattice.periodicity
+end
+
+function _motif_geometry(lattice::AtomicLattice)
+    _validate_atomic_components(lattice)
+    _validate_atomic_ase_cache(lattice)
+    cell = pyconvert(Matrix{Float64}, lattice.ase_lattice.get_cell())
+    scv = permutedims(cell)
+    rec = inv(scv[1:2, 1:2])
+    return scv, rec, lattice.lattice_positions, lattice.periodicity
+end
+
+function _enumerate_motif_core(lattice::AbstractLattice, distances::Vector{Float64}, K::Int,
                                template::Union{Nothing,Matrix{Float64}},
                                tol::Float64, expected_count::Union{Int,Nothing})
     npairs = length(distances)
@@ -1734,11 +1757,7 @@ function _enumerate_motif_core(lattice::MLattice, distances::Vector{Float64}, K:
     tol > 0 || throw(ArgumentError("tol must be positive"))
 
     M = num_sites(lattice)
-    dims = lattice.supercell_dimensions
-    scv = lattice.lattice_vectors * Diagonal([dims[1], dims[2], dims[3]])
-    rec = inv(scv)
-    pos = lattice.positions
-    per = lattice.periodicity
+    scv, rec, pos, per = _motif_geometry(lattice)
 
     # Wrap-around guard: the shortest periodic translation (over small
     # integer combinations of the periodic supercell vectors, which covers
@@ -1766,7 +1785,9 @@ function _enumerate_motif_core(lattice::MLattice, distances::Vector{Float64}, K:
         any(u -> abs(u - d) <= tol, uniq) || push!(uniq, d)
     end
 
-    dist(i, j) = _minimum_image_distance(scv, rec, per,
+    distance_kernel = lattice isa AtomicLattice ?
+        _atomic_minimum_image_distance : _minimum_image_distance
+    dist(i, j) = distance_kernel(scv, rec, per,
                                          view(pos, i, :), view(pos, j, :))
 
     # Per-site candidates at any signature distance, restricted to j > i:

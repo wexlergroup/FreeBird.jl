@@ -86,6 +86,21 @@ function enumerate_lattices(init_lattice::SLattice{G}) where {G}
     return lattices
 end
 
+function enumerate_lattices(init_lattice::AtomicLattice{C,G}) where {C,G}
+    AbstractWalkers._validate_atomic_components(init_lattice)
+    labels = sort!(AbstractWalkers.merge_components(init_lattice))
+    # The iterator preserves sorted occupation order. Copy ASE frames serially.
+    lattices = typeof(init_lattice)[]
+    for config in multiset_permutations(labels, length(labels))
+        lattice = deepcopy(init_lattice)
+        for c in 1:C
+            lattice.components[c] .= config .== c
+        end
+        push!(lattices, lattice)
+    end
+    return lattices
+end
+
 """
     exact_enumeration(lattice::SLattice{G}, cutoff_radii::Tuple{Float64, Float64}, h::ClassicalHamiltonian) where G
 
@@ -121,4 +136,18 @@ function exact_enumeration(lattice::MLattice{C,G}, h::ClassicalHamiltonian) wher
     return df, ls
 end
 
+"""
+    exact_enumeration(lattice::AtomicLattice, h)
 
+Enumerate all site assignments with the given species counts and evaluate
+each with a lattice Hamiltonian or `PyMLPotential`. Return a DataFrame of
+energies and occupation masks and the corresponding `LatticeGasWalkers`.
+"""
+function exact_enumeration(lattice::AtomicLattice,
+                           h::Union{ClassicalHamiltonian,PyMLPotential})
+    lattices = enumerate_lattices(lattice)
+    ls = LatticeGasWalkers(LatticeWalker.(lattices), h)
+    energies = [walker.energy for walker in ls.walkers]
+    configurations = [deepcopy(lattice.components) for lattice in lattices]
+    return DataFrame(energy=energies, config=configurations), ls
+end

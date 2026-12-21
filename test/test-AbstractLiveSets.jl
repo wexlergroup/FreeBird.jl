@@ -430,6 +430,43 @@ FreeBird.EnergyEval.interacting_energy(lattice::SLattice, h::ExtBadHam) = 1.6
         end
 
 
+        @testset "AtomicLattice live sets validate the system before assigning energies" begin
+            function slab(symbol; n=2, height=1.0, count=1)
+                AtomicLattice{1,SquareLattice}(
+                    lattice_atom="Pd", supercell_dimensions=(n, 2, 1),
+                    lattice_constant=4.0, periodicity=(true, true, false),
+                    adsorbate_atoms=[symbol], components=[count],
+                    num_nearest_neighbors=0, type_of_sites=["hollow"],
+                    adsorbate_height=height)
+            end
+            h = GenericLatticeHamiltonian(1.0, Float64[], u"eV")
+            template = slab("H")
+            for other in (template, slab("O"), slab("H"; n=3), slab("H"; height=1.5))
+                walkers = [LatticeWalker(template), LatticeWalker(other)]
+                @test_throws ArgumentError LatticeGasWalkers(walkers, h)
+                @test all(w -> iszero(w.energy), walkers)
+            end
+
+            walkers = replicate_walkers(template, 2)
+            mask = walkers[1].configuration.components[1]
+            for shared in (mask, vec(reshape(mask, 2, 2)))
+                walkers[2].configuration.components[1] = shared
+                @test_throws ArgumentError LatticeGasWalkers(walkers, h; assign_energy=false)
+            end
+
+            # Grand-canonical sampling permits different occupation counts.
+            walkers = [LatticeWalker(template), LatticeWalker(slab("H"; count=2))]
+            @test [w.energy for w in LatticeGasWalkers(walkers, h).walkers] == [1, 2]u"eV"
+
+            mktempdir() do dir
+                path = joinpath(dir, "species.extxyz")
+                write_walkers(path, [LatticeWalker(template), LatticeWalker(slab("O"))])
+                restored = read_walkers(path)
+                @test length(restored) == 2
+                @test_throws ArgumentError LatticeGasWalkers(restored, h; assign_energy=false)
+            end
+        end
+
         @testset "LatticeGasWalkers struct and functions tests" begin
             
             # Setup test components

@@ -8,6 +8,7 @@ module FreeBirdIO
 using AtomsIO, ExtXYZ, DataFrames, CSV
 using AtomsBase, Unitful
 using Arrow
+using ASEconvert, PythonCall
 
 using ..AbstractPotentials
 using ..AbstractWalkers
@@ -27,6 +28,7 @@ export convert_system_to_walker, convert_walker_to_system
 
 # include the save strategies
 include("save_strategies.jl")
+include("atomic_lattice_io.jl")
 
 """
     set_pbc(at::Atoms, pbc::Vector)
@@ -48,18 +50,21 @@ end
 """
     convert_system_to_walker(at::FlexibleSystem, resume::Bool)
 
-Converts a `FlexibleSystem` object to an `AtomWalker` object.
+Converts a `FlexibleSystem` to an `AtomWalker` or, for an `AtomicLattice` checkpoint, a `LatticeWalker`.
 
 # Arguments
 - `at::FlexibleSystem`: The `FlexibleSystem` object to convert.
 - `resume::Bool`: Whether to resume from previous data.
 
 # Returns
-- `AtomWalker`: The converted `AtomWalker` object.
+- `AtomWalker` or `LatticeWalker`: The converted walker.
 
 """
 function convert_system_to_walker(at::FlexibleSystem, resume::Bool)
     data = at.data
+    if _has_atomic_lattice_metadata(data)
+        return convert_system_to_atomic_lattice_walker(at, resume)
+    end
     energy = (haskey(data, :energy) && resume) ? data[:energy]*u"eV" : 0.0u"eV"
     iter = (haskey(data, :iter) && resume && data[:iter]>=0) ? data[:iter] : 0
     list_num_par = (haskey(data, :list_num_par) && resume) ? data[:list_num_par] : [length(at)]
@@ -75,6 +80,7 @@ end
     read_single_config(filename::String, pbc::Vector)
 
 Reads a single configuration from the specified file and sets the periodic boundary conditions (PBC) for the atoms.
+For an `AtomicLattice`, the boundary conditions stored in the file take precedence over `pbc`.
 
 # Arguments
 - `filename::String`: The name of the file to read the configuration from.
@@ -85,8 +91,9 @@ Reads a single configuration from the specified file and sets the periodic bound
 
 """
 function read_single_config(filename::String, pbc::Vector)
-    at = Atoms(read_frame(filename::String))
-    return set_pbc(at, pbc)
+    frame = read_frame(filename)
+    _check_atomic_frames(filename, (frame,); single=true)
+    return _config_with_pbc(frame, pbc)
 end
 
 """
@@ -111,6 +118,7 @@ end
     read_configs(filename::String, pbc::Vector)
 
 Reads atomic configurations from a file and applies periodic boundary conditions.
+For an `AtomicLattice`, the boundary conditions stored in the file take precedence over `pbc`.
 
 # Arguments
 - `filename::String`: The name of the file containing the atomic configurations.
@@ -121,8 +129,9 @@ An array of atomic configurations with periodic boundary conditions applied.
 
 """
 function read_configs(filename::String, pbc::Vector)
-    ats = Atoms.(read_frames(filename::String))
-    return [set_pbc(at, pbc) for at in ats]
+    frames = read_frames(filename)
+    _check_atomic_frames(filename, frames)
+    return [_config_with_pbc(frame, pbc) for frame in frames]
 end
 
 """
@@ -146,7 +155,8 @@ end
 """
     read_single_walker(filename::String; pbc::String="TTT", resume::Bool=true)
 
-Reads a single walker from the specified file.
+Reads a single walker from the specified file. For an `AtomicLattice`,
+the boundary conditions stored in the file take precedence over `pbc`.
 
 # Arguments
 - `filename::String`: The path to the file containing the walker data.
@@ -165,7 +175,9 @@ end
 """
     read_walkers(filename::String; pbc::String="TTT", resume::Bool=true)
 
-Reads walker configurations from a file.
+Reads walker configurations from a file. For an `AtomicLattice`, FreeBird
+uses the boundary conditions stored in the file. Set `resume=false` to keep
+the occupations and reset the energy and iteration number to zero.
 
 # Arguments
 - `filename::String`: The name of the file to read the walker configurations from.
@@ -209,6 +221,7 @@ end
 Append an `AtomWalker` object to a file.
 """
 function append_walker(filename::String, at::AtomWalker{C}) where C
+    _require_append_storage(filename, :atom_extxyz)
     sys = convert_walker_to_system(at)
     write_frame(filename, ExtXYZ.write_dict(Atoms(sys)), append=true)
 end
@@ -288,12 +301,40 @@ end
 
 Write a collection of `LatticeWalker` objects to a file.
 
+Save walkers containing an `AtomicLattice` in a separate `.extxyz` or `.xyz`
+file. Start with a nonempty collection so FreeBird can identify the lattice
+type. Use `append=true` to add walkers to an existing checkpoint. FreeBird
+needs read access to check the last frame and the number of components.
+An empty collection leaves an existing `AtomicLattice` checkpoint unchanged.
+If FreeBird cannot read an existing XYZ file to identify it, an empty
+collection cannot overwrite it.
+
+An `AtomicLattice` checkpoint includes any tie-breaking offset in the saved
+energy. The iteration number must fit in a signed 32-bit integer. Negative
+values restart at zero. Keep the original file for restarts, as rewriting
+it with ASE can change the quoting of the metadata.
+
 # Arguments
 - `filename::String`: The name of the file to write the walkers to.
 - `ats::Vector{LatticeWalker}`: The collection of `LatticeWalker` objects to write.
 
 """
 function write_walkers(filename::String, ats::Vector{LatticeWalker{C}}; append=false) where C
+    if any(at -> at.configuration isa AtomicLattice, ats)
+        all(at -> at.configuration isa AtomicLattice, ats) || throw(ArgumentError(
+            "cannot serialize mixed AtomicLattice and non-atomic lattice walkers"))
+        return _write_atomic_walkers(filename, ats, append)
+    end
+    if isempty(ats)
+        storage = _trajectory_storage_kind(filename)
+        storage === :atomic_lattice_extxyz && return nothing
+        if !append && storage === :unreadable && _is_xyz_path(filename)
+            throw(ArgumentError(
+                "cannot read '$filename' to check for an AtomicLattice checkpoint before overwrite"))
+        end
+    elseif append
+        _require_append_storage(filename, :lattice_csv)
+    end
     occupancies = [at.configuration.components for at in ats]
     energies = [at.energy.val for at in ats]
     iter = [at.iter for at in ats]

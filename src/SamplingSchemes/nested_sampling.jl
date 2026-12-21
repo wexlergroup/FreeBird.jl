@@ -1767,12 +1767,14 @@ end
 """
     _clone_walker_shared_geometry(w::LatticeWalker)
 
-Clone a lattice walker for a replacement walk, copying only its occupancy
+Clone an `MLattice` walker for a replacement walk, copying only its occupancy
 vectors, energy, and iteration counter while sharing the run-invariant
 geometry by reference (the `Val(:share_geometry)` constructor). The
 geometry fields are never mutated after construction and the lattice
 drivers are serial loops, so the clone is behaviorally identical to a
 `deepcopy`: it draws no randomness and changes no floating-point value.
+
+For an `AtomicLattice`, the clone uses `deepcopy` so each walker has its own ASE frame.
 """
 _clone_walker_shared_geometry(w::LatticeWalker) =
     _shared_geometry_walker(w, w.configuration)
@@ -1782,6 +1784,8 @@ function _shared_geometry_walker(w::LatticeWalker, cfg::MLattice{C,G}) where {C,
                            [copy(v) for v in cfg.components])
     return LatticeWalker(shared, energy=w.energy, iter=w.iter)
 end
+
+_shared_geometry_walker(w::LatticeWalker, cfg::AtomicLattice) = deepcopy(w)
 
 """
     _keep_unmoved_clone!(walker::LatticeWalker, h, ceiling::Float64, delta::Float64; mu::Float64=0.0) -> Bool
@@ -1847,6 +1851,9 @@ function _perturbation_energy_bound(h::GenericLatticeHamiltonian{N,U},
     end
     return b
 end
+function _perturbation_energy_bound(h::GenericLatticeHamiltonian{0}, lattice::AtomicLattice)
+    return abs(Float64(ustrip(h.on_site_interaction))) * num_sites(lattice)
+end
 function _perturbation_energy_bound(h::SiteFieldLatticeHamiltonian, lattice)
     b = _perturbation_energy_bound(h.base, lattice)
     b === nothing && return nothing
@@ -1892,6 +1899,15 @@ function _warn_perturbation_scale(liveset::LatticeGasWalkers, delta::Float64)
     return nothing
 end
 
+function _check_atomic_gc_components(liveset::LatticeGasWalkers)
+    # Both GC drivers randomize the input walkers in place before the first step.
+    if any(w -> w.configuration isa AtomicLattice &&
+                !(w.configuration isa AtomicLattice{1}), liveset.walkers)
+        throw(ArgumentError("grand-canonical lattice sampling requires a single-component AtomicLattice"))
+    end
+    return nothing
+end
+
 """
     _init_gc_walkers!(liveset::LatticeGasWalkers, gc_params::GrandCanonicalNestedSamplingParameters)
 
@@ -1899,6 +1915,7 @@ Initialize walkers with random microstates for grand-canonical NS.
 Each site is occupied independently with probability `gc_params.init_occupation_p`.
 """
 function _init_gc_walkers!(liveset::LatticeGasWalkers, gc_params::GrandCanonicalNestedSamplingParameters)
+    _check_atomic_gc_components(liveset)
     h = liveset.hamiltonian
     n_max = gc_params.n_max
     for walker in liveset.walkers
@@ -2025,6 +2042,7 @@ end
                                     save_strategy::DataSavingStrategy)
 
 Run the grand-canonical nested sampling loop.
+An `AtomicLattice` must have a single component.
 
 Initializes walkers with random microstates, then iterates: remove the
 highest-Ω walker, record (Ω, E, N), replace with a decorrelated clone.
@@ -2325,6 +2343,7 @@ each site occupied independently with probability `z0/(1 + z0)`.
 """
 function _init_ideal_gas_ref_walkers!(liveset::LatticeGasWalkers,
                                       params::IdealGasReferencedGCNSParameters)
+    _check_atomic_gc_components(liveset)
     h = liveset.hamiltonian
     z0 = params.reference_fugacity
     p0 = z0 / (1.0 + z0)
@@ -2436,6 +2455,7 @@ end
                                          save_strategy::DataSavingStrategy)
 
 Run the ideal-gas-referenced grand-canonical nested sampling loop.
+An `AtomicLattice` must have a single component.
 
 Walkers are initialized as exact i.i.d. draws from the ideal-lattice-gas
 prior at reference fugacity z0 (each site occupied with probability

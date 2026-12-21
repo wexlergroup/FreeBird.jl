@@ -181,3 +181,65 @@ energies, liveset, _ = nested_sampling(ls, ns_params, 10_000, mc, save)
 ```
 
 Fundamentally, using other MLIPs follows the same procedure as above. Be aware of the computational costs with MLIPS, one typically needs to use GPU for fast energy evaluations, or massively parallel CPU computations to distribute the workload.
+
+## Lattice sampling on an `AtomicLattice`
+
+FreeBird builds an ASE frame from the site occupations of an
+[`AtomicLattice`](@ref) and passes it to the calculator wrapped by
+`PyMLPotential`. The calculator must support every element in the slab and
+return a finite total energy in eV.
+
+The example below samples one oxygen atom on a 2×2 Pd(100) surface at 300 K.
+The four hollow sites are equivalent by symmetry, so you should obtain
+nearly the same energy for all four positions.
+
+```julia
+using FreeBird
+
+mlp = mace_model(
+    model="small", default_dtype="float64", enable_cueq=false)
+
+lattice = AtomicLattice{1,SquareLattice}(
+    lattice_atom="Pd",
+    surface=:fcc100,
+    supercell_dimensions=(2, 2, 1),
+    lattice_constant=3.947,
+    periodicity=(true, true, false),
+    adsorbate_atoms=["O"],
+    components=[1],
+    num_nearest_neighbors=0,
+    type_of_sites=["hollow"],
+)
+
+params = MetropolisMCParameters(
+    [300.0],
+    equilibrium_steps=10,
+    sampling_steps=20,
+    random_seed=42,
+)
+
+energies, configurations, heat_capacities, acceptance_rates =
+    monte_carlo_sampling(MCNewSample(), lattice, mlp, params)
+```
+
+`MCNewSample` keeps each species count fixed. The example skips neighbor
+construction because the calculator evaluates the entire slab. Choose at
+least one shell for moves that use first neighbors, such as contact-biased
+insertion.
+
+| Calculation | Adsorbate species |
+| --- | --- |
+| Exact enumeration at fixed composition | One or more |
+| Fixed-composition Metropolis or nested sampling | One or more |
+| Wang–Landau sampling at fixed composition | One or more |
+| Grand-canonical nested sampling | One |
+
+The last entry of `supercell_dimensions` counts substrate layers. Check
+convergence with slab thickness and validate `adsorbate_height` for the
+selected surface and adsorbates. FreeBird places every species at the same
+height and performs no structural relaxation.
+
+With `PyMLPotential`, FreeBird evaluates the energy of the slab and adsorbates
+each time the occupations change. In this example, `monte_carlo_sampling`
+keeps the final configuration at 300 K. Use `nvt_monte_carlo` to keep an
+independent ASE frame at each step.

@@ -76,11 +76,38 @@ function get_bin_index(energy::Float64, bins::Vector{Float64})
     return searchsortedfirst(bins, energy) - 1 # if hits the bin edge, it will be assigned to the previous bin
 end
 
+@inline _lattice_bin_index(::AbstractLattice, energy, bins) = get_bin_index(energy, bins)
+
+# The sampler checks the energy window before lookup. Each entropy entry
+# corresponds to the energy at the same index in cv.
+function _lattice_bin_index(::AtomicLattice, energy, bins)
+    upper = searchsortedfirst(bins, energy; lt=(<))
+    upper == 1 && return 1
+    lower = upper - 1
+    return energy - bins[lower] <= bins[upper] - energy ? lower : upper
+end
+
+function _validate_atomic_wl_parameters(parameters::WangLandauParameters)
+    parameters.num_steps > 0 || throw(ArgumentError("num_steps must be positive"))
+    parameters.max_iter >= 0 || throw(ArgumentError("max_iter must be non-negative"))
+    isfinite(parameters.flatness_criterion) &&
+        0.0 <= parameters.flatness_criterion < 1.0 || throw(ArgumentError(
+            "flatness_criterion must be finite and satisfy 0 ≤ criterion < 1"))
+    1.0 < parameters.f_min < parameters.f_initial < Inf ||
+        throw(ArgumentError("Wang-Landau factors must satisfy 1 < f_min < f_initial < Inf"))
+    bins = parameters.energy_bins
+    length(bins) >= 2 && all(isfinite, bins) &&
+        all(i -> bins[i] < bins[i + 1], 1:(length(bins) - 1)) ||
+        throw(ArgumentError("energy_bins must contain at least two finite, " *
+                            "strictly increasing values"))
+    return nothing
+end
+
 
 """
     wang_landau(
         lattice::AbstractLattice,
-        h::ClassicalHamiltonian,
+        h,
         wl_params::WangLandauParameters
     )
 
@@ -94,8 +121,13 @@ Perform the Wang-Landau sampling scheme for a lattice or an atomistic system.
 
 # Arguments
 - `lattice::AbstractLattice`/`walker::AtomWalker`: The initial lattice/atomistic configuration.
-- `h::ClassicalHamiltonian`/`pot::AbstractPotential`: The Hamiltonian parameters for the lattice/atomistic system.
+- `h`/`pot::AbstractPotential`: The energy model for the lattice/atomistic
+  system. An `AtomicLattice` accepts either a `ClassicalHamiltonian` or a
+  `PyMLPotential`.
 - `wl_params::WangLandauParameters`: The parameters for the Wang-Landau sampling scheme.
+  For `AtomicLattice`, choose finite factors with `1 < f_min < f_initial` and
+  representative energies covering the accessible range. Each energy maps
+  to the closest grid value, with ties going to the lower value.
 
 # Returns
 - `df::DataFrame`/`energies::Vector{Float64}`: The energies of the system at each step.
@@ -104,11 +136,14 @@ Perform the Wang-Landau sampling scheme for a lattice or an atomistic system.
 - `S::Vector{Float64}`: The entropy of the system.
 - `H::Vector{Int64}`: The histogram of the system.
 """
-function wang_landau(
-    lattice::AbstractLattice,
-    h::ClassicalHamiltonian,
-    wl_params::WangLandauParameters
-)
+wang_landau(lattice::AbstractLattice, h::ClassicalHamiltonian, params::WangLandauParameters) =
+    _lattice_wang_landau(lattice, h, params)
+
+wang_landau(lattice::AtomicLattice, potential::PyMLPotential, params::WangLandauParameters) =
+    _lattice_wang_landau(lattice, potential, params)
+
+function _lattice_wang_landau(lattice, h, wl_params)
+    lattice isa AtomicLattice && _validate_atomic_wl_parameters(wl_params)
     # Set the random seed
     Random.seed!(wl_params.random_seed)
 
@@ -132,6 +167,13 @@ function wang_landau(
     
     current_lattice = deepcopy(lattice)
     current_energy = interacting_energy(current_lattice, h).val
+    if lattice isa AtomicLattice
+        isfinite(current_energy) || throw(DomainError(current_energy,
+            "the initial AtomicLattice energy must be finite"))
+        first(wl_params.energy_bins) <= current_energy <= last(wl_params.energy_bins) ||
+            throw(ArgumentError("the initial AtomicLattice energy must lie " *
+                                "within energy_bins"))
+    end
     
     # push!(energies, current_energy)
     # push!(configurations, deepcopy(current_lattice))
@@ -151,15 +193,19 @@ function wang_landau(
             # generate_random_new_lattice_sample!(proposed_lattice)
             lattice_random_walk!(proposed_lattice)
 
-            # Calculate the proposed energy
-            proposed_energy = interacting_energy(proposed_lattice, h).val
+            # A null swap still contributes to the histogram.
+            unchanged = h isa PyMLPotential && proposed_lattice.components == current_lattice.components
+            proposed_energy = unchanged ? current_energy : interacting_energy(proposed_lattice, h).val
+            lattice isa AtomicLattice && !isfinite(proposed_energy) &&
+                throw(DomainError(proposed_energy,
+                    "the proposed AtomicLattice energy must be finite"))
 
             if proposed_energy > wl_params.energy_bins[end] || proposed_energy < wl_params.energy_bins[1]
                 continue
             end
             
-            current_bin = get_bin_index(current_energy, wl_params.energy_bins)
-            proposed_bin = get_bin_index(proposed_energy, wl_params.energy_bins)
+            current_bin = _lattice_bin_index(lattice, current_energy, wl_params.energy_bins)
+            proposed_bin = _lattice_bin_index(lattice, proposed_energy, wl_params.energy_bins)
 
             # Calculate the ratio of the density of states which results if the occupation state is swapped
             # η = g[current_bin] / g[proposed_bin]
@@ -170,13 +216,13 @@ function wang_landau(
 
             # If r < η, swap the occupation state
             if r < η
-                current_lattice = deepcopy(proposed_lattice)
+                current_lattice = lattice isa AtomicLattice ? proposed_lattice : deepcopy(proposed_lattice)
                 current_energy = proposed_energy
                 accepted += 1
             end
 
             # Set g(E) = g(E) * f and H(E) = H(E) + 1
-            current_bin = get_bin_index(current_energy, wl_params.energy_bins)
+            current_bin = _lattice_bin_index(lattice, current_energy, wl_params.energy_bins)
             # g[current_bin] *= f
             S[current_bin] += log(f)
             H[current_bin] += 1

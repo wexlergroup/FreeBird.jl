@@ -354,6 +354,99 @@ You should expect to see a single peak in the heat capacity curve around 40 K, a
 
 That's it! You have successfully run an exact enumeration simulation using the FreeBird.jl package.
 
+## Atomic adsorption lattices
+
+Use [`AtomicLattice`](@ref) to represent adsorbates on an explicit atomic
+surface. Each adsorption site can be empty or occupied by one adsorbate.
+FreeBird updates the ASE structure automatically when an atomic energy model
+evaluates a configuration.
+
+### Creating a surface
+
+The example places one oxygen atom on one of the four hollow sites above
+a 2×2 Pd(100) slab.
+
+````@example quick_start
+atomic = AtomicLattice{1,SquareLattice}(
+    lattice_atom="Pd",
+    surface=:fcc100,
+    supercell_dimensions=(2, 2, 1),
+    lattice_constant=3.947,
+    periodicity=(true, true, false),
+    adsorbate_atoms=["O"],
+    components=[1],
+    num_nearest_neighbors=2,
+    image_multiplicity=true,
+    type_of_sites=["hollow"],
+);
+(num_sites(atomic), occupied_site_count(atomic))
+````
+
+Here, `components=[1]` places one oxygen atom at random on one of the four
+hollow sites. To occupy the first site, use `components=[[true, false, false, false]]`.
+You can also specify the occupied fraction with `coverage`.
+
+For this 2×2 surface, we set `image_multiplicity=true` to include each
+periodic image in the neighbor list.
+
+Now, let's use the same Hamiltonian to enumerate the four configurations.
+
+````@example quick_start
+atomic_df, atomic_ls = exact_enumeration(atomic, ham);
+atomic_df.energy
+````
+
+Each configuration has an energy of −0.04 eV. The oxygen atom has no
+occupied neighbors in the first two shells, so only the on-site energy
+contributes.
+
+We can save these walkers and read them back using `write_walkers` and
+`read_walkers`.
+
+````@example quick_start
+write_walkers("pd100.extxyz", atomic_ls.walkers)
+walkers = read_walkers("pd100.extxyz");
+length(walkers)
+````
+
+### Adding multiple adsorbate species
+
+Set `C` to the number of species and list counts in the same order as
+`adsorbate_atoms`. Here the Pd surface carries one oxygen and one hydrogen.
+
+````@example quick_start
+binary_atomic = AtomicLattice{2,SquareLattice}(
+    lattice_atom="Pd",
+    surface=:fcc100,
+    supercell_dimensions=(2, 2, 1),
+    lattice_constant=3.947,
+    periodicity=(true, true, false),
+    adsorbate_atoms=["O", "H"],
+    components=[1, 1],
+    num_nearest_neighbors=2,
+    image_multiplicity=true,
+    type_of_sites=["hollow"],
+);
+occupied_site_count(binary_atomic)
+````
+
+To inspect the ASE structure after changing occupations, call
+[`sync_ase_lattice!`](@ref) before reading `binary_atomic.ase_lattice`.
+
+You can combine site families such as `"ontop"`, `"bridge"` and `"hollow"`.
+Two nearby sites can both be occupied, so include any required repulsion
+in the energy model.
+
+### Choosing an energy model
+
+For NVT sampling with `atomic` and `ham`, the energies are in eV, so we
+can use the default value of `kb`.
+
+Use [`PyMLPotential`](@ref) when an ASE calculator should evaluate
+the complete atomic structure. [Using Machine Learning Interatomic Potentials
+(MLIPs) in FreeBird](@ref) shows how to configure an MLIP for
+fixed-particle-number lattice sampling.
+
 ---
 
 *This page was generated using [Literate.jl](https://github.com/fredrikekre/Literate.jl).*

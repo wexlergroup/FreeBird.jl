@@ -1,4 +1,74 @@
+# A lattice extension can store occupations in component masks alone.
+struct MaskOnlyLattice <: AbstractLattice
+    components::Vector{Vector{Bool}}
+end
+FreeBird.AbstractWalkers.num_lattice_components(::MaskOnlyLattice) = 1
+FreeBird.AbstractWalkers.num_sites(lattice::MaskOnlyLattice) = length(lattice.components[1])
+FreeBird.EnergyEval.interacting_energy(lattice::MaskOnlyLattice,
+                                       h::GenericLatticeHamiltonian) =
+    sum(lattice.components[1]) * h.on_site_interaction
+function FreeBird.MonteCarloMoves.random_microstate!(lattice::MaskOnlyLattice;
+                                                    p::Float64=0.5)
+    lattice.components[1] .= rand(num_sites(lattice)) .< p
+    return lattice
+end
+function FreeBird.MonteCarloMoves.lattice_insert_particle!(lattice::MaskOnlyLattice)
+    site = findfirst(!, lattice.components[1])
+    site === nothing && return false, lattice, 0
+    lattice.components[1][site] = true
+    return true, lattice, site
+end
+function FreeBird.MonteCarloMoves.lattice_delete_particle!(lattice::MaskOnlyLattice)
+    site = findfirst(identity, lattice.components[1])
+    site === nothing && return false, lattice, 0
+    lattice.components[1][site] = false
+    return true, lattice, site
+end
+
+mutable struct FailingAtomicDelta <: ClassicalHamiltonian
+    remaining::Int
+end
+FreeBird.AbstractHamiltonians.supports_site_deltas(::FailingAtomicDelta) = true
+FreeBird.EnergyEval.interacting_energy(::AtomicLattice, ::FailingAtomicDelta) = 0.0u"eV"
+function FreeBird.EnergyEval.site_flip_delta(::AtomicLattice, h::FailingAtomicDelta, ::Int)
+    h.remaining -= 1
+    h.remaining == 0 && error("injected delta failure")
+    return 0.0u"eV"
+end
+
 @testset "Monte Carlo Moves tests" begin
+    @testset "Custom lattice insertions and deletions" begin
+        for route in (:insert, :delete), mode in (:per_proposal, :carried)
+            inserting = route === :insert
+            lattice = MaskOnlyLattice([[!inserting, false]])
+            h = GenericLatticeHamiltonian(inserting ? 1.0 : -1.0,
+                                           Float64[], u"eV")
+            walker = LatticeWalker(lattice)
+            assign_energy!(walker, h)
+            before = copy.(lattice.components)
+            energy_before = walker.energy
+            ceiling = inserting ? 0.5 : -0.5
+            accepted, rate, walker, _, _, stats = MC_grand_canonical_walk!(
+                1, walker, h, ceiling, 0.0;
+                p_move=0.0, p_insert=inserting ? 1.0 : 0.0,
+                perturbation_mode=mode)
+            @test !accepted
+            @test rate == 0.0
+            @test lattice.components == before
+            @test walker.energy == energy_before
+            @test inserting ? stats.insert_uniform_attempted == 1 :
+                              stats.delete_attempted == 1
+        end
+
+        h = GenericLatticeHamiltonian(-0.04, Float64[], u"eV")
+        liveset = LatticeGasWalkers([LatticeWalker(MaskOnlyLattice([falses(4)]))], h)
+        parameters = GrandCanonicalNestedSamplingParameters(
+            init_occupation_p=1.0, n_max=0, energy_perturbation=0.0)
+        FreeBird.SamplingSchemes._init_gc_walkers!(liveset, parameters)
+        @test liveset.walkers[1].configuration.components == [falses(4)]
+        @test liveset.walkers[1].energy == 0.0u"eV"
+    end
+
     @testset "lattice random walk tests" begin
 
         sl = SLattice{SquareLattice}(components=[[1,2,3,4]])
@@ -13,6 +83,187 @@
         @test occupied_site_count(ml) == occupied_site_count(new_ml)
         @test length(ml.components[1]) == length(new_ml.components[1])
         @test length(ml.components[2]) == length(new_ml.components[2])
+    end
+
+    @testset "AtomicLattice proposals roll back calculator failures" begin
+        namespace = FreeBird.EnergyEval.pydict()
+        FreeBird.EnergyEval.pyimport("builtins").exec("""
+def adsorption_signature(atoms):
+    selected = atoms.get_tags() == 0
+    return sorted((int(number), tuple(position)) for number, position in
+                  zip(atoms.numbers[selected], atoms.positions[selected]))
+class FreeBirdProposalFaultCalculator:
+    def __init__(self, atoms, outcome):
+        self.original = adsorption_signature(atoms)
+        self.outcome = outcome
+    def get_potential_energy(self, atoms):
+        if adsorption_signature(atoms) != self.original:
+            if self.outcome == 'raise': raise RuntimeError('injected proposal failure')
+            return float('nan')
+        return 0.0
+""", namespace)
+        for components in 1:2, route in (:swap, :cluster, :insert, :delete),
+            mode in (:per_proposal, :carried), outcome in ("raise", "nan")
+            components > 1 && route in (:insert, :delete) && continue
+            masks = [collect(1:9) .== component for component in 1:components]
+            lattice = AtomicLattice{components,SquareLattice}(
+                lattice_atom="Pd", supercell_dimensions=(3, 3, 1),
+                lattice_constant=3.947, periodicity=(true, true, false),
+                adsorbate_atoms=["O", "H"][1:components], components=masks,
+                num_nearest_neighbors=1, type_of_sites=["ontop"])
+            calculator = PyMLPotential(FreeBird.AbstractPotentials.ASEcalculator(
+                namespace["FreeBirdProposalFaultCalculator"](lattice.ase_lattice, outcome)))
+            walker = LatticeWalker(lattice; energy=0.0u"eV", iter=7)
+            Random.seed!(1)
+            expected_error = outcome == "raise" ? FreeBird.EnergyEval.PyException : DomainError
+            if route == :swap
+                @test_throws expected_error MC_random_walk!(20, walker, calculator, 10.0;
+                    perturbation_mode=mode)
+            elseif route == :cluster
+                @test_throws expected_error FreeBird.MonteCarloMoves.MC_cluster_walk!(
+                    20, walker, calculator, 10.0, 1.0; perturbation_mode=mode)
+            else
+                @test_throws expected_error MC_grand_canonical_walk!(
+                    20, walker, calculator, 10.0, 0.0;
+                    p_move=0.0, p_insert=route == :insert ? 1.0 : 0.0,
+                    perturbation_mode=mode)
+            end
+            @test lattice.components == masks
+            @test walker.energy == 0.0u"eV"
+            @test walker.iter == 7
+            @test interacting_energy(lattice, calculator) == 0.0u"eV"
+            @test lattice.synced_components == masks
+            @test length(lattice.ase_lattice) == prod(lattice.supercell_dimensions) + sum(sum, masks)
+        end
+    end
+
+    @testset "AtomicLattice incremental proposal failures" begin
+        lattice = AtomicLattice{1,SquareLattice}(
+            lattice_atom="Pd", supercell_dimensions=(2, 2, 1),
+            lattice_constant=3.947, periodicity=(true, true, false),
+            adsorbate_atoms=["O"], components=[[true, false, false, false]],
+            num_nearest_neighbors=1, image_multiplicity=true, type_of_sites=["ontop"])
+        for route in (:insert, :delete, :fixed, :uniform_pair, :occupied_empty)
+            walker = LatticeWalker(deepcopy(lattice); iter=7)
+            swap = route in (:fixed, :uniform_pair, :occupied_empty)
+            model = FailingAtomicDelta(swap ? 2 : 1)
+            Random.seed!(42)
+            if route == :fixed
+                @test_throws ErrorException MC_random_walk!(50, walker, model, 1.0;
+                                                           incremental=true)
+            else
+                @test_throws ErrorException MC_grand_canonical_walk!(
+                    50, walker, model, 1.0, 0.0; incremental=true,
+                    p_move=swap ? 1.0 : 0.0, p_insert=route == :insert ? 1.0 : 0.0,
+                    swap_mode=swap ? route : :uniform_pair)
+            end
+            @test model.remaining == 0
+            @test walker.configuration.components == lattice.components
+            @test walker.energy == 0.0u"eV"
+            @test walker.iter == 7
+            @test_nowarn sync_ase_lattice!(walker.configuration)
+        end
+    end
+
+    @testset "Integer coupling with periodic self-images" begin
+        lattice = AtomicLattice{1,SquareLattice}(
+            lattice_atom="Pd", supercell_dimensions=(1, 1, 1),
+            lattice_constant=3.947, periodicity=(true, true, false),
+            adsorbate_atoms=["O"], components=[0], num_nearest_neighbors=1,
+            image_multiplicity=true, type_of_sites=["hollow"])
+        h = GenericLatticeHamiltonian(0u"eV", [1]u"eV")
+        @test site_flip_delta(lattice, h, 1) == 2u"eV"
+        set_occupied!(lattice, 1, true)
+        @test interacting_energy(lattice, h) == 2u"eV"
+        @test site_flip_delta(lattice, h, 1) == -2u"eV"
+    end
+
+    @testset "AtomicLattice contact and cavity sites" begin
+        lattice = AtomicLattice{2,SquareLattice}(
+            lattice_atom="Pd", surface=:fcc100,
+            supercell_dimensions=(2, 2, 2), lattice_constant=3.947,
+            periodicity=(true, true, false), adsorbate_atoms=["H", "O"],
+            components=[falses(4), [true, false, false, false]],
+            num_nearest_neighbors=2, image_multiplicity=true, type_of_sites=["ontop"])
+
+        # Sites 2 and 3 share an edge with O. Site 4 is diagonally opposite.
+        @test lattice_biased_sites(lattice; predicate=:contact) == [2, 3]
+        @test lattice_biased_sites(lattice; predicate=:cavity) == [4]
+        @test lattice_biased_sites(lattice; predicate=:contact, shells=2) == [2, 3, 4]
+        @test isempty(lattice_biased_sites(lattice; predicate=:cavity, shells=2))
+        set_occupied!(lattice, 2, true, 1)
+        @test lattice_biased_sites(lattice; predicate=:contact) == [3, 4]
+    end
+
+    @testset "AtomicLattice contact-biased deletion of the last particle" begin
+        lattice = AtomicLattice{1,SquareLattice}(
+            lattice_atom="Pd", supercell_dimensions=(2, 1, 1),
+            lattice_constant=3.947, periodicity=(true, true, false),
+            adsorbate_atoms=["O"], components=[[true, false]],
+            num_nearest_neighbors=1, type_of_sites=["hollow"])
+        h = GenericLatticeHamiltonian(0.0, [0.0], u"eV")
+
+        # Only uniform insertion can reverse this deletion, so acceptance is min(1, 1/(4z0)).
+        for (z0, remaining) in ((0.25, 0), (0.5, 1), (1.0, 1))
+            walker = LatticeWalker(deepcopy(lattice))
+            Random.seed!(4)  # Propose deletion with a Metropolis draw of 0.677.
+            MC_grand_canonical_walk!(1, walker, h, 1.0, 0.0;
+                                     p_move=0.0, p_insert=0.5, p_bias=0.5, z0=z0)
+            @test n_occupied(walker.configuration) == remaining
+        end
+    end
+
+    @testset "AtomicLattice incremental fixed-N walks" begin
+        atomic = AtomicLattice{1,SquareLattice}(
+            lattice_atom="Pd", surface=:fcc100,
+            supercell_dimensions=(4, 4, 2), lattice_constant=3.947,
+            periodicity=(true, true, false), adsorbate_atoms=["O"],
+            components=[0], num_nearest_neighbors=2,
+            type_of_sites=["hollow"])
+        for site in 1:6
+            set_occupied!(atomic, site, true)
+        end
+        sync_ase_lattice!(atomic)
+        pair = GenericLatticeHamiltonian(-0.04, [-0.01, -0.0025], u"eV")
+
+        walker = LatticeWalker(deepcopy(atomic),
+            energy=interacting_energy(atomic, pair), iter=0)
+        Random.seed!(2)
+        accepted, _, walker = MC_random_walk!(
+            1, walker, pair, 1.0e6; incremental=true)
+        @test accepted
+        @test walker.configuration.components !=
+              walker.configuration.synced_components
+        sync_ase_lattice!(walker.configuration)
+        @test walker.configuration.synced_components == walker.configuration.components
+
+        matrix_ham = MLatticeHamiltonian(1, [pair])
+        matrix_walker = LatticeWalker(deepcopy(atomic),
+            energy=interacting_energy(atomic, matrix_ham), iter=0)
+        Random.seed!(2)
+        matrix_result = @test_nowarn MC_random_walk!(
+            1, matrix_walker, matrix_ham, 1.0e6; incremental=true)
+        @test matrix_result[1]
+        @test matrix_walker.configuration.components == walker.configuration.components
+        @test isapprox(matrix_walker.energy,
+                       interacting_energy(matrix_walker.configuration,
+                                          matrix_ham))
+
+        # Uniform insertions and deletions use the same draws in both walks.
+        Random.seed!(42)
+        full = MC_grand_canonical_walk!(100, walker, pair, 1.0, 0.0; p_move=0.0, p_insert=0.5)
+        Random.seed!(42)
+        incremental = MC_grand_canonical_walk!(100, matrix_walker, matrix_ham, 1.0, 0.0;
+                                                p_move=0.0, p_insert=0.5, incremental=true)
+        @test full[6] == incremental[6]
+        @test matrix_walker.configuration.components == walker.configuration.components
+        @test matrix_walker.energy ≈ walker.energy
+
+        # Both walks must reject edited geometry before proposing a local flip.
+        walker.configuration.neighbors[1][1][1] = 1
+        @test_throws ArgumentError MC_random_walk!(1, walker, pair, 1.0; incremental=true)
+        @test_throws ArgumentError MC_grand_canonical_walk!(
+            1, walker, pair, 1.0, 0.0; incremental=true)
     end
 
     @testset "Swap occupied sites across components tests" begin
@@ -1068,6 +1319,20 @@
                 fill(false, 3))
             @test_throws ArgumentError geometric_cluster_swap!(gen, 0.3;
                 record=Tuple{Int,Int}[])
+        end
+
+        @testset "cluster growth probability validation" begin
+            atomic = AtomicLattice{1,SquareLattice}(
+                lattice_atom="Pd", supercell_dimensions=(3, 3, 1),
+                lattice_constant=3.947, periodicity=(true, true, false),
+                adsorbate_atoms=["O"], components=[1],
+                num_nearest_neighbors=1, type_of_sites=["ontop"])
+            for p in (-Inf, -0.1, 1.1, Inf, NaN)
+                @test_throws ArgumentError geometric_cluster_swap!(atomic, p)
+            end
+            for p in (0.0, 1.0)
+                @test_nowarn geometric_cluster_swap!(atomic, p)
+            end
         end
     end
 end

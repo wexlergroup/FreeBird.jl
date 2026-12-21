@@ -12,6 +12,7 @@ using ..AbstractWalkers
 using ..AbstractPotentials
 using ..AbstractHamiltonians
 using AtomsCalculators
+using PythonCall
 
 export pbc_dist, pbc_displacement
 export interacting_energy, frozen_energy

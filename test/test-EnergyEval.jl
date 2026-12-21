@@ -851,6 +851,242 @@
         @test frozen_energy(empty_at, cps, [0, 0], [true, true]) == 0.0u"eV"
     end
 
+    @testset "AtomicLattice lattice Hamiltonians" begin
+        atomic = AtomicLattice{1,SquareLattice}(
+            lattice_atom="Pd", supercell_dimensions=(4, 4, 1),
+            lattice_constant=3.947, periodicity=(true, true, false),
+            adsorbate_atoms=["O"], coverage=0.0,
+            num_nearest_neighbors=2, type_of_sites=["hollow"])
+        atomic.components[1][[1, 2, 6, 11]] .= true
+        pair = GenericLatticeHamiltonian(-0.04, [-0.01, -0.0025], u"eV")
+        single_component_matrix = MLatticeHamiltonian(1, [pair])
+
+        expected = FreeBird.EnergyEval.lattice_interaction_energy(
+            atomic.components[1], atomic.neighbors, pair) +
+            sum(atomic.components[1]) * pair.on_site_interaction
+        @test interacting_energy(atomic, pair) == expected
+
+        field = collect(1:num_sites(atomic)) .* 1e-3 .* u"eV"
+        field_ham = SiteFieldLatticeHamiltonian(pair, field)
+        @test interacting_energy(atomic, field_ham) ==
+              expected + sum(field[atomic.components[1]])
+
+        cluster_ham = ClusterLatticeHamiltonian(pair,
+            [ClusterInteraction(0.012u"eV", [(1, 2, 6)])])
+        @test interacting_energy(atomic, cluster_ham) == expected + 0.012u"eV"
+
+        @test interacting_energy(atomic, single_component_matrix) == expected
+
+        for ham in (pair, single_component_matrix, field_ham, cluster_ham)
+            for site in (1, 3, 6, 16)
+                e0 = interacting_energy(atomic, ham)
+                delta = site_flip_delta(atomic, ham, site)
+                set_occupied!(atomic, site, !is_occupied(atomic, site))
+                e1 = interacting_energy(atomic, ham)
+                @test isapprox(e1 - e0, delta; atol=1e-13u"eV")
+                set_occupied!(atomic, site, !is_occupied(atomic, site))
+            end
+        end
+        invalid_geometry = deepcopy(atomic)
+        invalid_geometry.cutoff_radii[1] += 0.1
+        @test_throws ArgumentError site_flip_delta(
+            invalid_geometry, pair, 1)
+
+        multi = AtomicLattice{2,SquareLattice}(
+            lattice_atom="Pd", supercell_dimensions=(4, 4, 1),
+            lattice_constant=3.947, periodicity=(true, true, false),
+            adsorbate_atoms=["O", "H"], coverage=0.0,
+            num_nearest_neighbors=2, type_of_sites=["hollow"])
+        multi.components[1][[1, 2, 6]] .= true
+        multi.components[2][[3, 7, 12]] .= true
+        h_multi = MLatticeHamiltonian(2, [
+            GenericLatticeHamiltonian(-0.04, [-0.01, -0.002], u"eV"),
+            GenericLatticeHamiltonian(-0.03, [-0.008, -0.001], u"eV"),
+            GenericLatticeHamiltonian(-0.02, [-0.006, -0.0005], u"eV")])
+        expected_multi = zero(1.0u"eV")
+        for i in 1:2
+            ham = h_multi.Hamiltonians[i, i]
+            expected_multi += FreeBird.EnergyEval.lattice_interaction_energy(
+                multi.components[i], multi.neighbors, ham)
+            expected_multi += sum(multi.components[i]) * ham.on_site_interaction
+            for j in (i + 1):2
+                expected_multi += FreeBird.EnergyEval.inter_component_energy(
+                    multi.components[i], multi.components[j], multi.neighbors,
+                    h_multi.Hamiltonians[i, j])
+            end
+        end
+        @test isapprox(interacting_energy(multi, h_multi), expected_multi;
+                       atol=1e-13u"eV")
+
+        tiny = AtomicLattice{1,SquareLattice}(
+            lattice_atom="Pd", supercell_dimensions=(2, 2, 1),
+            lattice_constant=3.947, periodicity=(true, true, false),
+            adsorbate_atoms=["O"], coverage=0.5,
+            num_nearest_neighbors=1, type_of_sites=["hollow"])
+        tiny_ham = GenericLatticeHamiltonian(-0.04, [-0.01], u"eV")
+        exact_df, exact_liveset = exact_enumeration(tiny, tiny_ham)
+        @test nrow(exact_df) == 6
+        @test length(exact_liveset.walkers) == 6
+        @test all(sum(first(config)) == 2 for config in exact_df.config)
+        @test all(w -> w.energy == interacting_energy(w.configuration, tiny_ham),
+                  exact_liveset.walkers)
+    end
+
+    @testset "AtomicLattice bond counts and signed removal energies" begin
+        # The two periodic O–H bonds each contribute 7 eV.
+        binary = AtomicLattice{2,SquareLattice}(
+            lattice_atom="Pd", supercell_dimensions=(1, 2, 1),
+            lattice_constant=4.0, periodicity=(true, true, false),
+            adsorbate_atoms=["O", "H"], components=[1, 1],
+            num_nearest_neighbors=1, image_multiplicity=true, type_of_sites=["ontop"])
+        for T in (Float64, Float32, Int8)
+            like = GenericLatticeHamiltonian(T(0) * u"eV", [T(0)] * u"eV")
+            unlike = GenericLatticeHamiltonian(T(0) * u"eV", [T(7)] * u"eV")
+            h = MLatticeHamiltonian(2, [like, unlike, like])
+            @test interacting_energy(binary, h) == 14u"eV"
+        end
+
+        # Eighteen 0.6 eV bonds exceed Int64 when expressed in attoelectronvolts.
+        full = AtomicLattice{1,SquareLattice}(
+            lattice_atom="Pd", supercell_dimensions=(3, 3, 1),
+            lattice_constant=4.0, periodicity=(true, true, false),
+            adsorbate_atoms=["O"], coverage=1.0,
+            num_nearest_neighbors=1, type_of_sites=["hollow"])
+        h = GenericLatticeHamiltonian(0u"aeV", [600_000_000_000_000_000u"aeV"])
+        before = interacting_energy(full, h)
+        delta = site_flip_delta(full, h, 1)
+        @test before ≈ 10.8u"eV"
+        @test delta ≈ -2.4u"eV"
+        set_occupied!(full, 1, false)
+        @test interacting_energy(full, h) == before + delta
+
+        for (T, n, shells, onsite, pair, total, delta) in (
+                (UInt, 3, 1, 0, 1, 18, -4),
+                (Float16, 16, 3, 0, 1, 1536, -12),
+                (Float32, 32, 1, -0.2, 0.1, 0, -0.2))
+            lattice = AtomicLattice{1,SquareLattice}(
+                lattice_atom="Pd", supercell_dimensions=(n, n, 1),
+                lattice_constant=4.0, periodicity=(true, true, false),
+                adsorbate_atoms=["O"], coverage=1.0,
+                num_nearest_neighbors=shells, type_of_sites=["hollow"])
+            h = GenericLatticeHamiltonian(T(onsite) * u"eV", fill(T(pair) * u"eV", shells))
+            before = interacting_energy(lattice, h)
+            @test before ≈ total * u"eV" atol=1e-7u"eV"
+            @test site_flip_delta(lattice, h, 1) ≈ delta * u"eV" atol=1e-7u"eV"
+            if T === UInt
+                q = one(T) * u"eV"
+                cluster = ClusterLatticeHamiltonian(h, [ClusterInteraction(q, [(1, 2, 3)])])
+                field = SiteFieldLatticeHamiltonian(cluster, fill(q, n^2))
+                @test interacting_energy(lattice, field) == 28u"eV"
+                @test site_flip_delta(lattice, field, 1) == -6u"eV"
+            end
+            set_occupied!(lattice, 1, false)
+            @test interacting_energy(lattice, h) - before ≈ delta * u"eV" atol=1e-7u"eV"
+        end
+    end
+
+    @testset "AtomicLattice species and coordinates at the calculator" begin
+        lattice = AtomicLattice{2,SquareLattice}(
+            lattice_atom="Pd", surface=:fcc100,
+            supercell_dimensions=(2, 2, 2), lattice_constant=3.947,
+            periodicity=(true, true, false), adsorbate_atoms=["H", "O"],
+            components=[1, 1], num_nearest_neighbors=0,
+            type_of_sites=["ontop"], adsorbate_height=1.25)
+
+        namespace = FreeBird.EnergyEval.pydict()
+        FreeBird.EnergyEval.pyimport("builtins").exec("""
+class SiteEnergy:
+    def get_potential_energy(self, atoms):
+        substrate = [a for a in atoms if a.tag != 0]
+        assert [a.symbol for a in substrate] == ["Pd"] * 8
+        top = max(a.z for a in substrate)
+        spacing = 3.947 / 2**0.5
+        energy = 0.0
+        for atom in atoms:
+            if atom.tag == 0:
+                assert abs(atom.z - top - 1.25) < 1e-10
+                site = 1 + atom.x / spacing + 2 * atom.y / spacing
+                energy += {"H": -1, "O": 5}[atom.symbol] * site
+        return energy
+""", namespace)
+        model = PyMLPotential(FreeBird.AbstractPotentials.ASEcalculator(namespace["SiteEnergy"]()))
+        # Each placement of H and O on distinct sites has a unique energy.
+        states, _ = exact_enumeration(lattice, model)
+        @test length(unique(states.config)) == 12
+        for (energy, (h, o)) in zip(states.energy, states.config)
+            @test energy ≈ (5 * findfirst(o) - findfirst(h)) * u"eV"
+        end
+    end
+
+    @testset "AtomicLattice Python calculator metadata isolation" begin
+        atomic = AtomicLattice{1,SquareLattice}(
+            lattice_atom="Pd", surface=:fcc100,
+            supercell_dimensions=(2, 2, 2), lattice_constant=3.947,
+            periodicity=(true, true, false), adsorbate_atoms=["H"],
+            components=[1], num_nearest_neighbors=0,
+            type_of_sites=["hollow"])
+
+        namespace = FreeBird.EnergyEval.pydict()
+        FreeBird.EnergyEval.pyimport("builtins").exec(
+            """
+import copy
+
+class FreeBirdMetadataSensitiveCalculator:
+    def __init__(self):
+        self.previous_info = None
+        self.calls = 0
+        self.saw_adsorbate_info = []
+
+    def get_potential_energy(self, atoms):
+        self.calls += 1
+        self.saw_adsorbate_info.append("adsorbate_info" in atoms.info)
+        if self.previous_info is not None:
+            assert self.previous_info == atoms.info
+        self.previous_info = copy.deepcopy(atoms.info)
+        return float(len(atoms))
+""", namespace)
+        python_calc = namespace["FreeBirdMetadataSensitiveCalculator"]()
+        calc = PyMLPotential(
+            FreeBird.AbstractPotentials.ASEcalculator(python_calc))
+
+        expected = length(atomic.ase_lattice) * u"eV"
+        @test interacting_energy(atomic, calc) == expected
+        @test interacting_energy(deepcopy(atomic), calc) == expected
+        @test FreeBird.EnergyEval.pyconvert(Int, python_calc.calls) == 2
+        @test FreeBird.EnergyEval.pyconvert(
+            Vector{Bool}, python_calc.saw_adsorbate_info) == [false, false]
+        @test FreeBird.EnergyEval.pyconvert(
+            Bool, atomic.ase_lattice.info.__contains__("adsorbate_info"))
+    end
+
+
+    @testset "AtomicLattice calculator failures preserve the ASE cache" begin
+        lattice = AtomicLattice{1,SquareLattice}(
+            lattice_atom="Pd", supercell_dimensions=(2, 2, 1),
+            lattice_constant=3.947, periodicity=(true, true, false),
+            adsorbate_atoms=["H"], components=[1],
+            num_nearest_neighbors=0, type_of_sites=["ontop"])
+        namespace = FreeBird.EnergyEval.pydict()
+        FreeBird.EnergyEval.pyimport("builtins").exec("""
+class FreeBirdFaultCalculator:
+    def __init__(self, value): self.value = value
+    def get_potential_energy(self, atoms):
+        atoms.positions[:] += 1
+        if self.value == 'raise': raise RuntimeError('injected calculator failure')
+        return self.value
+""", namespace)
+        before = FreeBird.EnergyEval.pyconvert(
+            Matrix{Float64}, lattice.ase_lattice.get_positions())
+        for value in (NaN, Inf, -Inf, "raise")
+            calculator = PyMLPotential(FreeBird.AbstractPotentials.ASEcalculator(
+                namespace["FreeBirdFaultCalculator"](value)))
+            expected_error = value isa String ? FreeBird.EnergyEval.PyException : DomainError
+            @test_throws expected_error interacting_energy(lattice, calculator)
+            @test FreeBird.EnergyEval.pyconvert(
+                Matrix{Float64}, lattice.ase_lattice.get_positions()) == before
+            @test isnothing(FreeBird.AbstractWalkers._validate_atomic_ase_cache(lattice))
+        end
+    end
 end
 
 # Fixtures for the external-field tests (#290). Structs must sit at file top level;

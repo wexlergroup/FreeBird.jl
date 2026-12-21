@@ -98,6 +98,14 @@ function _apply_cluster_pairs!(lattice::MLattice{C,G},
     return lattice
 end
 
+function _apply_cluster_pairs!(lattice::AtomicLattice,
+                               pairs::Vector{Tuple{Int,Int}})
+    for (a, b) in pairs
+        a != b && swap_sites!(lattice, a, b)
+    end
+    return lattice
+end
+
 """
     _site_to_grid(site::Int, Lx::Int, Ly::Int) -> Tuple{Int,Int,Int}
 
@@ -136,6 +144,12 @@ is preserved (no reflection in the non-periodic z direction).
     return _grid_to_site(rx, ry, gz, Lx, Ly)
 end
 
+@inline _cluster_first_shell(lattice::MLattice, site::Int) =
+    lattice.neighbors[site][1]
+
+@inline _cluster_first_shell(lattice::AtomicLattice, site::Int) =
+    isempty(lattice.neighbors[site]) ? Int[] : lattice.neighbors[site][1]
+
 """
     _build_geometric_cluster(lattice, seed, reflect, p) -> Vector{Tuple{Int,Int}}
 
@@ -144,7 +158,7 @@ pairing each visited site with its image under the `reflect` closure (a
 self-inverse site-index map supplied by the geometry-specific caller).
 Returns a vector of (site, reflected_site) pairs.
 """
-function _build_geometric_cluster(lattice::MLattice,
+function _build_geometric_cluster(lattice::AbstractLattice,
                                   seed::Int,
                                   reflect::F,
                                   p::Float64) where {F}
@@ -163,7 +177,7 @@ function _build_geometric_cluster(lattice::MLattice,
         push!(cluster, (s, r))
 
         # Grow to first-shell neighbors with probability p
-        for n in lattice.neighbors[s][1]
+        for n in _cluster_first_shell(lattice, s)
             if n ∉ visited && rand() < p
                 push!(stack, n)
             end
@@ -401,4 +415,52 @@ function geometric_cluster_swap!(lattice::MLattice{C,GenericLattice}, p::Float64
     throw(ArgumentError("geometric_cluster_swap! supports square and triangular " *
         "lattices only, got a GenericLattice configuration; use swap-only " *
         "decorrelation (clusters_freq = 0) for generic geometries"))
+end
+
+"""
+    geometric_cluster_swap!(lattice::AtomicLattice, p::Float64)
+
+Perform a periodic point-inversion cluster move using a validated reflection
+map over `all_sites`. The growth probability `p` must lie in [0, 1]. Swapping
+all components preserves each species count. The selected adsorption-site set
+must be closed under inversion about at least one of its own sites.
+Otherwise the function throws an `ArgumentError`.
+
+On a periodic grid with one site per cell, inversion about a site preserves
+index parity along each even-length direction. On a 2×2 grid every site maps
+to itself. Include local swaps to mix those sectors, even when cluster
+acceptance is high.
+"""
+function geometric_cluster_swap!(lattice::AtomicLattice, p::Float64;
+                                 record::Union{Nothing,Vector{Tuple{Int,Int}}}=nothing)
+    isfinite(p) && 0.0 <= p <= 1.0 || throw(ArgumentError(
+        "cluster growth probability p must be finite and satisfy 0 ≤ p ≤ 1, got $p"))
+    n_sites = num_sites(lattice)
+    pivot = rand(1:n_sites)
+    reflection_row = AbstractWalkers._ensure_atomic_reflection_row!(lattice, pivot)
+    if isempty(reflection_row)
+        # Try sites in random order so each valid pivot is equally likely.
+        # Keep only the current reflection map.
+        for candidate in randperm(n_sites)
+            reflection_row = AbstractWalkers._ensure_atomic_reflection_row!(
+                lattice, candidate)
+            if !isempty(reflection_row)
+                break
+            end
+        end
+    end
+    isempty(reflection_row) && throw(ArgumentError(
+        "the AtomicLattice adsorption-site set has no periodic point-inversion " *
+        "center, so geometric cluster moves are unavailable for " *
+        "type_of_sites=$(lattice.type_of_sites) and periodicity=$(lattice.periodicity)"))
+    seed = rand(1:n_sites)
+    reflect = site -> reflection_row[site]
+    cluster = _build_geometric_cluster(lattice, seed, reflect, p)
+    _apply_cluster_pairs!(lattice, cluster)
+    if record !== nothing
+        for pair in cluster
+            pair[1] != pair[2] && push!(record, pair)
+        end
+    end
+    return lattice
 end

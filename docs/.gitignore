@@ -1,2 +1,5 @@
 build/
 site/
+
+.CondaPkg
+.CondaPkg/*
